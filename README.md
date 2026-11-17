@@ -14,7 +14,7 @@ Desktop and mobile clients talk to a **dumb relay**: the server never sees messa
 
 ## Downloads
 
-All builds are on the website: **[flashchatmain.netlify.app](https://flashchatmain.netlify.app/)**
+All builds are on the website: **https://securechatsec.vercel.app/**
 
 | Platform | Version | Notes |
 |----------|---------|-------|
