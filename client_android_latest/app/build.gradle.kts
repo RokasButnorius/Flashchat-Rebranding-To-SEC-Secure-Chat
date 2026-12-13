@@ -24,6 +24,18 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // Committed on purpose: it is the standard Android debug key, and
+            // pinning it means local builds and CI builds upgrade each other
+            // instead of failing with INSTALL_FAILED_UPDATE_INCOMPATIBLE.
+            storeFile = rootProject.file("keystore/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = true
