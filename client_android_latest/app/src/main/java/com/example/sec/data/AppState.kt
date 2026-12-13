@@ -1,0 +1,911 @@
+﻿package com.example.sec.data
+
+import android.content.SharedPreferences
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.max
+
+enum class Route { Splash, Login, Chats, Chat, Settings }
+
+/**
+ * All UI state + the glue between Compose and the Python core.
+ * Every Python call runs on Dispatchers.IO; state is only touched on main.
+ */
+class AppState(
+    private val scope: CoroutineScope,
+    private val prefs: SharedPreferences,
+    private val filesDir: String,
+    private val appContext: android.content.Context,
+) {
+    var route by mutableStateOf(Route.Splash)
+        private set
+
+    var userId by mutableStateOf("")
+        private set
+
+    var anonymous by mutableStateOf(false)
+        private set
+
+    var connected by mutableStateOf(false)
+        private set
+
+    var restoring by mutableStateOf(true)
+        private set
+
+    var prefillUser by mutableStateOf("")
+        private set
+
+    var myBioSaved by mutableStateOf(false)
+        private set
+
+    var busy by mutableStateOf(false)
+        private set
+
+    var status by mutableStateOf("")
+        private set
+
+    var statusIsError by mutableStateOf(false)
+        private set
+
+    var peerId by mutableStateOf<String?>(null)
+        private set
+
+    var searchQuery by mutableStateOf("")
+        private set
+
+    var searchResults by mutableStateOf<List<Contact>>(emptyList())
+        private set
+
+    var searching by mutableStateOf(false)
+        private set
+
+    var notice by mutableStateOf<String?>(null)
+        private set
+
+    var version by mutableStateOf("")
+        private set
+
+    var relay by mutableStateOf("")
+        private set
+
+    var avatarIds by mutableStateOf(listOf("default"))
+        private set
+
+    var bio by mutableStateOf("")
+        private set
+
+    var avatarId by mutableStateOf("default")
+        private set
+
+    var backupProfile by mutableStateOf<BackupProfile.Profile?>(null)
+        private set
+
+    var pendingRecovery by mutableStateOf<String?>(null)
+        private set
+
+    var pendingTwoStep by mutableStateOf<String?>(null)
+        private set
+
+    var resetPrompt by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissResetPrompt() {
+        prefs.edit().putBoolean("reset_seen_v1", true).apply()
+        resetPrompt = null
+    }
+
+    fun finishReset() {
+        scope.launch {
+            prefs.edit().putBoolean("reset_seen_v1", true).apply()
+            withContext(Dispatchers.IO) {
+                runCatching { }
+                runCatching { Engine.logout() }
+                runCatching { Engine.wipeLocalData() }
+            }
+            resetPrompt = null
+            userId = ""
+            connected = false
+            anonymous = false
+            route = Route.Login
+            notify("Fresh start - sign up with a new account")
+        }
+    }
+
+    fun clearPendingRecovery() {
+        pendingRecovery = null
+        pendingTwoStep = null
+    }
+
+    fun importBackup(json: String, password: String) {
+        scope.launch {
+            val restored = withContext(Dispatchers.IO) {
+                Engine.configure(filesDir)
+                Engine.importBackupFile(json, password)
+            }
+            if (restored.isNullOrBlank()) {
+                notify("Could not open that backup (wrong password or damaged file)")
+            } else {
+                markRestored(restored)
+            }
+        }
+    }
+
+    fun markRestored(name: String) {
+        prefillUser = name
+        prefs.edit().putString("last_user", name).apply()
+        notify("Account restored - sign in with your password")
+    }
+
+    fun recoverTwoStep(user: String, phrase: String, password: String) {
+        if (busy) return
+        busy = true
+        status = ""
+        statusIsError = false
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                Engine.configure(filesDir)
+                Engine.recoverTwoStep(user.trim(), phrase, password)
+            }
+            busy = false
+            if (result.isSuccess) {
+                notify("Password reset. Sign in with your new password.")
+            } else {
+                status = friendly(result.exceptionOrNull()?.message)
+                statusIsError = true
+            }
+        }
+    }
+
+    fun changePassword(current: String, replacement: String) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                Engine.changePassword(current, replacement)
+            }
+            notify(
+                if (result.isSuccess) "Password changed"
+                else friendly(result.exceptionOrNull()?.message)
+            )
+        }
+    }
+
+    fun generateRecoveryKey() {
+        scope.launch {
+            val phrase = withContext(Dispatchers.IO) { Engine.makeRecoveryKey() }
+            if (phrase.isNullOrBlank()) {
+                notify("Could not create a recovery key")
+            } else {
+                pendingRecovery = phrase
+            }
+        }
+    }
+
+    fun recoverAccount(user: String, phrase: String, password: String) {
+        if (busy) return
+        busy = true
+        status = ""
+        statusIsError = false
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                Engine.configure(filesDir)
+                Engine.recoverAccount(user.trim(), phrase, password)
+            }
+            busy = false
+            if (result.isSuccess) {
+                notify("Password reset. Sign in with your new password.")
+            } else {
+                status = friendly(result.exceptionOrNull()?.message)
+                statusIsError = true
+            }
+        }
+    }
+
+    private var backupTicker: Job? = null
+
+    private val syncDeviceId: String
+        get() {
+            val existing = prefs.getString("sync_device", null)
+            if (!existing.isNullOrBlank()) return existing
+            val fresh = java.util.UUID.randomUUID().toString().take(8)
+            prefs.edit().putString("sync_device", fresh).apply()
+            return fresh
+        }
+
+    init {
+        backupProfile = null
+    }
+
+    fun createBackupProfile(name: String) {
+        val clean = name.trim().ifBlank { "$userId Drive" }
+        val profile = BackupProfile.Profile(name = clean)
+        BackupProfile.save(appContext, profile)
+        backupProfile = profile
+    }
+
+    fun setBackupEnabled(enabled: Boolean) {
+        val profile = backupProfile ?: return
+        val updated = profile.copy(enabled = enabled)
+        BackupProfile.save(appContext, updated)
+        backupProfile = updated
+    }
+
+    fun setBackupInterval(minutes: Int) {
+        val profile = backupProfile ?: return
+        val updated = profile.copy(intervalMinutes = minutes)
+        BackupProfile.save(appContext, updated)
+        backupProfile = updated
+    }
+
+    fun deleteBackupProfile() {
+        BackupProfile.clear(appContext)
+        backupProfile = null
+        notify("Backup profile removed")
+    }
+
+    fun syncNow(driveSignedIn: Boolean) {
+        // Cloud sync is not part of this release.
+    }
+
+    fun backupNow(driveSignedIn: Boolean) {
+        // Cloud backup is not part of this release.
+    }
+
+    data class Banner(val text: String, val kind: String, val sticky: Boolean)
+
+    var banner by mutableStateOf<Banner?>(null)
+        private set
+
+    private var bannerJob: Job? = null
+
+    fun showBanner(text: String, kind: String = "info", seconds: Int = 10, sticky: Boolean = false) {
+        if (text.isBlank()) return
+        banner = Banner(text, kind, sticky)
+        bannerJob?.cancel()
+        if (!sticky) {
+            bannerJob = scope.launch {
+                delay(max(3, seconds) * 1000L)
+                if (banner?.text == text) banner = null
+            }
+        }
+    }
+
+    fun dismissBanner() {
+        bannerJob?.cancel()
+        banner = null
+    }
+
+    val contacts = mutableStateMapOf<String, Contact>()
+    val chats = mutableStateMapOf<String, SnapshotStateList<Message>>()
+    val avatarPaths = mutableStateMapOf<String, String>()
+    val friendIds = mutableStateMapOf<String, Boolean>()
+
+    fun isFriend(userId: String): Boolean = friendIds.containsKey(userId)
+
+    private fun loadPictureCaches() {
+        for ((user, path) in Engine.cachedAvatars()) avatarPaths[user] = path
+    }
+
+    val sortedContacts: List<Contact>
+        get() = contacts.values
+            .filter { it.userId.lowercase() != userId.lowercase() }
+            .sortedWith(
+            compareByDescending<Contact> { it.lastTs }
+                .thenBy { it.userId.lowercase() }
+        )
+
+    private var historySave: Job? = null
+
+    fun conversation(peer: String): List<Message> = chats[peer] ?: emptyList()
+
+    // ------------------------------------------------------------------
+    // encrypted local history
+    // ------------------------------------------------------------------
+
+    private fun chatsJson(): String {
+        // One flat list, same shape the desktop client writes, so either
+        // client can open the other's history file.
+        val messages = JSONArray()
+        for ((peer, list) in chats) {
+            for (message in list) {
+                messages.put(
+                    JSONObject()
+                        .put("id", message.id)
+                        .put("peer", peer)
+                        .put("sender", if (message.mine) userId else peer)
+                        .put("text", message.text)
+                        .put("mine", message.mine)
+                        .put("ts", message.ts)
+                        .put("system", message.system)
+                )
+            }
+        }
+        return JSONObject()
+            .put("version", 2)
+            .put("messages", messages)
+            .toString()
+    }
+
+    private fun hydrateHistory(json: String) {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return
+        val known = chats.values.flatMap { list -> list.map { it.id } }.toHashSet()
+
+        fun ingest(peer: String, item: JSONObject) {
+            val text = item.optString("text")
+            val ts = item.optLong("ts")
+            val id = item.optString("id").ifBlank { "${ts}_$peer" }
+            if (!known.add(id)) return
+            val message = Message(
+                id = id,
+                peer = peer,
+                text = text,
+                mine = item.optBoolean("mine"),
+                ts = ts,
+                system = item.optBoolean("system"),
+            )
+            chats.getOrPut(peer) { mutableStateListOf() }.add(message)
+        }
+
+        val flat = root.optJSONArray("messages")
+        if (flat != null) {
+            for (i in 0 until flat.length()) {
+                val item = flat.optJSONObject(i) ?: continue
+                val peer = item.optString("peer")
+                if (peer.isBlank()) continue
+                ingest(peer, item)
+            }
+        } else {
+            for (peer in root.keys()) {
+                val array = root.optJSONArray(peer) ?: continue
+                for (i in 0 until array.length()) {
+                    array.optJSONObject(i)?.let { ingest(peer, it) }
+                }
+            }
+        }
+
+        for (list in chats.values) list.sortBy { it.ts }
+        for (list in chats.values) {
+            val last = list.lastOrNull() ?: continue
+            val existing = contacts[list.first().peer]
+            if (existing != null && existing.lastTs < last.ts) {
+                contacts[list.first().peer] = existing.copy(
+                    lastText = last.text,
+                    lastTs = last.ts,
+                )
+            }
+        }
+    }
+
+    private fun loadHistory() {
+        scope.launch {
+            val json = withContext(Dispatchers.IO) { Engine.loadHistory() } ?: return@launch
+            if (json.isNotBlank() && json != "{}") hydrateHistory(json)
+        }
+    }
+
+    private fun scheduleHistorySave() {
+        historySave?.cancel()
+        historySave = scope.launch {
+            delay(600)
+            withContext(Dispatchers.IO) { Engine.saveHistory(chatsJson()) }
+        }
+    }
+
+    fun restoreHistoryBlob(blob: String) {
+        scope.launch {
+            val json = withContext(Dispatchers.IO) { Engine.restoreHistory(blob) }
+            if (json == null) {
+                notify("Could not restore those messages")
+            } else {
+                hydrateHistory(json)
+                notify("Messages restored")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // start-up
+    // ------------------------------------------------------------------
+
+    fun bootstrap() {
+        scope.launch {
+            val saved = prefs.getString("last_user", "").orEmpty()
+            prefillUser = saved
+
+            // No saved account: show the form immediately and let Python
+            // warm up underneath. Login will wait for it if the user is fast.
+            if (saved.isBlank()) {
+                restoring = false
+                route = Route.Login
+            }
+
+            val ready = withContext(Dispatchers.IO) {
+                Engine.configure(filesDir)
+                Engine.warmUp()
+            }
+            version = ready
+            relay = withContext(Dispatchers.IO) { Engine.relayUrl() }
+            avatarIds = withContext(Dispatchers.IO) { Engine.avatars() }
+
+            if (saved.isBlank()) return@launch
+
+            // A boot-started background service may already hold the session.
+            val already = withContext(Dispatchers.IO) {
+                Engine.isLoggedIn() && Engine.getUserId().orEmpty() == saved
+            }
+            if (already) {
+                userId = saved
+                connected = true
+                route = Route.Chats
+                restoring = false
+                loadPictureCaches()
+                loadHistory()
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        Engine.listContacts()
+                    }
+                }
+                notify("Welcome back, $saved")
+                return@launch
+            }
+
+            val attempt = withContext(Dispatchers.IO) { Engine.autoLogin(saved) }
+            if (attempt.ok) {
+                userId = saved
+                connected = true
+                route = Route.Chats
+                restoring = false
+                loadPictureCaches()
+                loadHistory()
+                notify("Welcome back, $saved")
+                return@launch
+            }
+            restoring = false
+            route = Route.Login
+            notify("Sign in again on this phone - your saved sign-in expired.")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // auth
+    // ------------------------------------------------------------------
+
+    fun login(
+        user: String,
+        passphrase: String,
+        isAnonymous: Boolean,
+        remember: Boolean,
+        createAccount: Boolean,
+    ) {
+        if (busy) return
+        val name = user.trim()
+        if (name.isBlank()) {
+            status = "Pick a username first."
+            statusIsError = true
+            return
+        }
+        if (!isAnonymous && passphrase.isBlank()) {
+            status = "Enter your password."
+            statusIsError = true
+            return
+        }
+        busy = true
+        status = ""
+        statusIsError = false
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                Engine.configure(filesDir)
+                Engine.login(name, passphrase, isAnonymous, remember && !isAnonymous, createAccount)
+            }
+            busy = false
+            if (result.ok) {
+                if (createAccount && !isAnonymous) {
+                    pendingRecovery = runCatching { Engine.recoveryPhrase() }.getOrDefault("")
+                    pendingTwoStep = runCatching { Engine.twoStepPhrase() }.getOrDefault("")
+                }
+                userId = result.userId.ifBlank { name }
+                anonymous = isAnonymous
+                connected = true
+                prefs.edit().putString("last_user", userId).apply()
+                route = Route.Chats
+                loadPictureCaches()
+                loadHistory()
+            } else {
+                statusIsError = true
+                status = friendly(result.error)
+            }
+        }
+    }
+
+    fun signOut() {
+        scope.launch {
+            withContext(Dispatchers.IO) { Engine.logout() }
+            contacts.clear()
+            chats.clear()
+            avatarPaths.clear()
+            friendIds.clear()
+            peerId = null
+            connected = false
+            anonymous = false
+            userId = ""
+            searchQuery = ""
+            searchResults = emptyList()
+            bio = ""
+            avatarId = "default"
+            status = ""
+            statusIsError = false
+            route = Route.Login
+        }
+    }
+
+    fun deleteLocalAccount() {
+        scope.launch {
+            withContext(Dispatchers.IO) { Engine.wipeLocalData() }
+            withContext(Dispatchers.IO) { Engine.logout() }
+            contacts.clear()
+            chats.clear()
+            avatarPaths.clear()
+            friendIds.clear()
+            prefs.edit().remove("last_user").apply()
+            peerId = null
+            connected = false
+            anonymous = false
+            userId = ""
+            searchQuery = ""
+            searchResults = emptyList()
+            bio = ""
+            avatarId = "default"
+            status = ""
+            statusIsError = false
+            route = Route.Login
+            notify("Account data deleted from this device")
+        }
+    }
+
+    fun afterImport() {
+        signOut()
+        notify("Backup imported â€” sign in with that account")
+    }
+
+    // ------------------------------------------------------------------
+    // navigation
+    // ------------------------------------------------------------------
+
+    fun openChat(peer: String) {
+        peerId = peer
+        if (!contacts.containsKey(peer)) {
+            contacts[peer] = Contact(peer)
+        }
+        searchQuery = ""
+        searchResults = emptyList()
+        route = Route.Chat
+    }
+
+    fun openChats() {
+        peerId = null
+        route = Route.Chats
+    }
+
+    fun openSettings() {
+        if (contacts[userId] != null) {
+            bio = contacts[userId]?.bio.orEmpty()
+            avatarId = contacts[userId]?.avatarId ?: "default"
+        }
+        route = Route.Settings
+    }
+
+    fun back() {
+        when (route) {
+            Route.Chat, Route.Settings -> openChats()
+            else -> Unit
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // messaging
+    // ------------------------------------------------------------------
+
+    fun send(text: String) {
+        val peer = peerId ?: return
+        val body = text.trim()
+        if (body.isEmpty()) return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { Engine.sendMessage(peer, body) }
+            if (result.isFailure) {
+                addMessage(
+                    peer = peer,
+                    text = "Not delivered â€” ${friendly(result.exceptionOrNull()?.message)}",
+                    mine = false,
+                    ts = System.currentTimeMillis(),
+                    system = true,
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // contacts / search
+    // ------------------------------------------------------------------
+
+    fun updateSearch(query: String) {
+        searchQuery = query
+        if (query.trim().length < 2) {
+            searchResults = emptyList()
+            searching = false
+        }
+    }
+
+    fun runSearch(query: String) {
+        val q = query.trim()
+        if (q.length < 2) return
+        searching = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { Engine.searchUsers(q) }
+            if (result.isFailure) {
+                searching = false
+                notify("Search failed â€” ${friendly(result.exceptionOrNull()?.message)}")
+            }
+            delay(5000)
+            searching = false
+        }
+    }
+
+    fun addContact(id: String) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { Engine.addContact(id) }
+            if (result.isFailure) {
+                notify(friendly(result.exceptionOrNull()?.message))
+            } else {
+                notify("Added $id")
+            }
+        }
+    }
+
+    fun dismissSearch() {
+        searchQuery = ""
+        searchResults = emptyList()
+        searching = false
+    }
+
+    // ------------------------------------------------------------------
+    // profile
+    // ------------------------------------------------------------------
+
+    fun updateBio(value: String) {
+        bio = value
+        myBioSaved = false
+    }
+
+    fun setAvatar(id: String) {
+        avatarId = id
+        myBioSaved = false
+    }
+
+    fun saveProfile() {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                Engine.updateProfile(bio.trim().ifBlank { "" }, avatarId)
+            }
+            myBioSaved = result.isSuccess
+            notify(
+                if (result.isSuccess) "Profile saved"
+                else "Could not save profile"
+            )
+        }
+    }
+
+    fun setAvatarImage(path: String) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { Engine.setAvatarImage(path) }
+            notify(if (result.isSuccess) "Profile photo updated" else "Could not upload the photo")
+        }
+    }
+
+    fun removeAvatarImage() {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { Engine.removeAvatarImage() }
+            if (result.isSuccess) {
+                avatarPaths.remove(userId)
+                notify("Profile photo removed")
+            } else {
+                notify("Could not remove the photo")
+            }
+        }
+    }
+
+
+    // ------------------------------------------------------------------
+    // events from Python
+    // ------------------------------------------------------------------
+
+    fun removeContact(userId: String) {
+        scope.launch {
+            withContext(Dispatchers.IO) { Engine.removeContact(userId) }
+            dropContact(userId)
+        }
+    }
+
+    fun dropContact(userId: String) {
+        contacts.remove(userId)
+        friendIds.remove(userId)
+        chats.remove(userId)
+        avatarPaths.remove(userId)
+        if (peerId == userId) peerId = null
+    }
+
+    fun handleEvents(events: List<JSONObject>) {
+        for (event in events) {
+            when (event.optString("kind")) {
+                "message" -> {
+                    val peer = event.optString("peer")
+                    if (peer.isBlank()) continue
+                    addMessage(
+                        peer = peer,
+                        text = event.optString("text"),
+                        mine = event.optBoolean("mine"),
+                        ts = (event.optDouble("ts", 0.0) * 1000L).toLong()
+                            .takeIf { it > 0 } ?: System.currentTimeMillis(),
+                    )
+                }
+
+                "presence" -> {
+                    val user = event.optString("user")
+                    val online = event.optBoolean("online")
+                    contacts[user]?.let { contacts[user] = it.copy(online = online) }
+                }
+
+                "contacts" -> {
+                    val incoming0 = event.optJSONArray("contacts")
+                    if (incoming0 == null || incoming0.length() == 0) {
+                        // An empty answer is usually transient; keep the list.
+                    } else {
+                        friendIds.clear()
+                        for (i in 0 until incoming0.length()) {
+                            val incoming = incoming0.optJSONObject(i)?.toContact() ?: continue
+                            if (incoming.userId.isBlank()) continue
+                            friendIds[incoming.userId] = true
+                            val existing = contacts[incoming.userId]
+                            contacts[incoming.userId] = incoming.copy(
+                                lastText = existing?.lastText ?: incoming.lastText,
+                                lastTs = existing?.lastTs ?: incoming.lastTs,
+                            )
+                        }
+                    }
+                }
+
+                "contact_added" -> {
+                    val contact = event.optJSONObject("contact")?.toContact() ?: continue
+                    if (contact.userId.isBlank()) continue
+                    friendIds[contact.userId] = true
+                    val existing = contacts[contact.userId]
+                    contacts[contact.userId] = contact.copy(
+                        lastText = existing?.lastText ?: "",
+                        lastTs = existing?.lastTs ?: 0L,
+                    )
+                }
+
+                "contact_removed" -> {
+                    val id = event.optString("user")
+                    if (id.isNotBlank()) dropContact(id)
+                }
+
+                "search" -> {
+                    val array = event.optJSONArray("results") ?: JSONArray()
+                    searchResults = (0 until array.length()).mapNotNull {
+                        array.optJSONObject(it)?.toContact()
+                    }.filter { it.userId.isNotBlank() && it.userId != userId }
+                    searching = false
+                }
+
+
+                "reset_prompt" -> {
+                    if (!prefs.getBoolean("reset_seen_v1", false)) {
+                        resetPrompt = event.optString("message")
+                    }
+                }
+
+                "error" -> notify(friendly(event.optString("reason")))
+
+                "live_notice" -> showBanner(
+                    event.optString("message"),
+                    event.optString("kind").ifBlank { "info" },
+                    event.optInt("duration_sec", 10),
+                )
+
+                "send_failed" -> notify("Message not delivered")
+
+                "session" -> if (event.optString("state") == "reset") {
+                    val peer = event.optString("peer")
+                    notify("Security session with $peer was reset â€” next message re-keys")
+                }
+
+                "connected" -> connected = true
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // helpers
+    // ------------------------------------------------------------------
+
+    private fun addMessage(
+        peer: String,
+        text: String,
+        mine: Boolean,
+        ts: Long,
+        system: Boolean = false,
+    ) {
+        val list = chats.getOrPut(peer) { mutableStateListOf() }
+        val id = "${ts}_${mine}_${text.hashCode()}"
+        if (list.any { it.id == id }) return
+        list.add(Message(id, peer, text, mine, ts, system))
+        if (list.size > 500) {
+            list.removeRange(0, max(0, list.size - 500))
+        }
+        val existing = contacts[peer]
+        contacts[peer] = (existing ?: Contact(peer)).copy(
+            lastText = if (mine) "You: $text" else text,
+            lastTs = ts,
+            online = if (mine) existing?.online ?: false else true,
+        )
+        scheduleHistorySave()
+    }
+
+    fun notify(message: String) {
+        notice = message
+        scope.launch {
+            delay(4500)
+            if (notice == message) notice = null
+        }
+    }
+
+    private fun friendly(raw: String?): String {
+        val error = raw?.trim().orEmpty()
+        if (error.isEmpty()) return "Something went wrong."
+        return when {
+            error.contains("no_such_user", true) ->
+                "No account with that name yet."
+
+            error.contains("InvalidTag", true) ||
+                error.contains("CryptoError", true) ||
+                error.contains("wrong passphrase", true) ||
+                error.contains("VaultError", true) ||
+                error.contains("decrypt", true) ->
+                "Wrong password. Tap \"Use a recovery key\" to reset it."
+
+            error.contains("Connection", true) ||
+                error.contains("timed out", true) ||
+                error.contains("TimeoutError", true) ||
+                error.contains("refused", true) ||
+                error.contains("getaddrinfo", true) ||
+                error.contains("handshake", true) ||
+                error.contains("Network", true) ||
+                error.contains("EOF", true) ->
+                "Can't reach the relay right now. Check your connection."
+
+            error.contains("no saved account", true) ||
+                error.contains("no longer valid", true) ->
+                "Sign in again to unlock your vault."
+
+
+
+            error.contains("avatar_too_large", true) ->
+                "That picture is too big."
+
+            error.contains("bad_avatar", true) ->
+                "That picture couldn't be read."
+
+            else -> error
+        }
+    }
+}

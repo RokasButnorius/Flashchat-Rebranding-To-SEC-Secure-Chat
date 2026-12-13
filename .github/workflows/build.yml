@@ -1,92 +1,123 @@
-name: Build Desktop Release
+name: Build SEC
 
 on:
   push:
     tags:
+      - 'MUO*'
       - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  desktop:
+    name: Windows portable + installer
     runs-on: windows-latest
-    permissions:
-      contents: write
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller -r client-desktop/requirements.txt
+
+      - name: Build executable
+        working-directory: client-desktop
+        run: pyinstaller Sec.spec --noconfirm
+
+      - name: Portable zip
+        working-directory: client-desktop
+        run: |
+          Compress-Archive -Path dist/Sec/* -DestinationPath "SEC-${{ github.ref_name }}-win64.zip" -Force
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        working-directory: client-desktop
+        run: |
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc "installer\sec.iss"
+          Get-ChildItem installer\output
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sec-desktop
+          path: |
+            client-desktop/SEC-*-win64.zip
+            client-desktop/installer/output/SECSetup-*.exe
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
+      - name: Build APK
+        working-directory: client_android_latest
         run: |
-          python -m pip install --upgrade pip
-          pip install pyinstaller
-          pip install websockets
-          pip install -r client-desktop/requirements.txt
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon
 
-      - name: Locate sounddevice PortAudio data folder
-        id: sd
+      - name: Rename APK
+        working-directory: client_android_latest
         run: |
-          $sdData = python -c "import os, sounddevice; print(os.path.join(os.path.dirname(sounddevice.__file__), '_sounddevice_data'))"
-          Write-Host "sounddevice data folder: $sdData"
-          if (-not (Test-Path $sdData)) {
-            Write-Error "sounddevice _sounddevice_data missing at $sdData"
-            exit 1
-          }
-          Get-ChildItem -Recurse $sdData | Select-Object -First 20
-          "sd_data=$sdData" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          cp app/build/outputs/apk/debug/app-debug.apk "../SEC-${{ github.ref_name }}.apk"
 
-      - name: Ensure source/ folder exists
-        working-directory: client-desktop
-        run: |
-          if (-not (Test-Path "source")) {
-            New-Item -ItemType Directory -Path "source" -Force | Out-Null
-          }
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sec-android
+          path: SEC-*.apk
+          if-no-files-found: error
 
-      - name: Build Executable with PyInstaller
-        working-directory: client-desktop
-        run: |
-          pyinstaller `
-            --noconfirm `
-            --onedir `
-            --windowed `
-            --name="SEC" `
-            --icon="logo.ico" `
-            --collect-all "qasync" `
-            --collect-all "PySide6" `
-            --collect-all "cv2" `
-            --collect-all "numpy" `
-            --collect-all "PIL" `
-            --collect-all "certifi" `
-            --collect-all "nacl" `
-            --collect-all "websockets" `
-            --add-data "${{ steps.sd.outputs.sd_data }};_sounddevice_data" `
-            --add-data "source;source" `
-            --hidden-import "sounddevice" `
-            --hidden-import "_cffi_backend" `
-            --hidden-import "cffi" `
-            --hidden-import "websockets" `
-            main.py
+  release:
+    name: Publish release
+    needs: [desktop, android]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
 
-      - name: Verify bundled natives
-        working-directory: client-desktop
-        run: |
-          Write-Host "--- sounddevice data ---"
-          Get-ChildItem -Recurse dist/SEC/_internal/_sounddevice_data -ErrorAction SilentlyContinue
-          Write-Host "--- cv2 native ---"
-          Get-ChildItem -Recurse dist/SEC/_internal/cv2 -Filter *.pyd -ErrorAction SilentlyContinue | Select-Object -First 5
+      - name: List files
+        run: find artifacts -type f -maxdepth 3
 
-      - name: Compress Build Artifact
-        working-directory: client-desktop
-        run: |
-          powershell Compress-Archive -Path dist/SEC/* -DestinationPath dist/SEC-Windows-x64.zip
-
-      - name: Create GitHub Release
+      - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          files: client-desktop/dist/SEC-Windows-x64.zip
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ github.ref_name }}
+          body: |
+            SEC ${{ github.ref_name }} - Major Update Of 2026
+
+            Downloads:
+            - Windows installer (SECSetup)
+            - Windows portable zip
+            - Android APK
+          files: |
+            artifacts/sec-desktop/**/*.zip
+            artifacts/sec-desktop/**/*.exe
+            artifacts/sec-android/**/*.apk
+          fail_on_unmatched_files: false

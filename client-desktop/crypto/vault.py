@@ -247,7 +247,13 @@ class Vault:
             plaintext = sw.aead_decrypt(key, sw.unb64(payload["blob"]))
             return json.loads(plaintext)
         except Exception as e:
-            print(f"[vault] auto-unlock failed, falling back to manual login: {e}")
+            # Drop the stale blob: otherwise every launch fails the same way
+            # and "stay signed in" can never recover.
+            print(f"[vault] auto-unlock failed, forgetting the saved sign-in: {e}")
+            try:
+                remember_path.unlink()
+            except Exception:
+                pass
             return None
 
     def has_remember_me(self) -> bool:

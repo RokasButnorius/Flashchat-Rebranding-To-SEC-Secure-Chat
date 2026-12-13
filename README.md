@@ -1,150 +1,152 @@
-# SEC
+# SEC Secure Chat
 
-**End-to-end encrypted messaging and calling**
+**End-to-end encrypted messaging and calling for Windows and Android.**
 
-Project started 2026-06 · First public release 2026-08-07  
+Project started 2026-06 · Current release **MUO26 V1.0** (Major Update Of 2026)
 Made by [Rokas Butnorius](https://github.com/RokasButnorius)
 
-Desktop and mobile clients talk to a **dumb relay**: the server never sees message plaintext or private keys.
+Desktop and mobile clients talk to a **dumb relay**: it stores ciphertext and the
+social graph, never message plaintext or private keys.
 
-> **Status:** Early / experimental pre-release.  
-> Protocol and APIs will change. **Not audited** — use at your own risk.
+> **Status:** early release. The protocol is stable but the apps are young.
+> Not independently audited - use at your own risk.
 
 ---
 
 ## Downloads
 
-All builds are on the website: **https://securechatsec.vercel.app/**
+Everything is on the website: **https://flashchat.store**
 
-| Platform | Version | Notes |
-|----------|---------|-------|
-| **Android** | v0.2 | Debug APK (arm64-v8a + armeabi-v7a) |
-| **Windows** | v0.2 | x64 build |
-| **Web** | WIP | Not E2EE yet |
+| Platform | Build | Notes |
+|----------|-------|-------|
+| **Windows** | Installer (`SECSetup-*.exe`) | Per-user install, shortcuts, uninstaller. No admin needed. |
+| **Windows** | Portable (`Sec-*-win64.zip`) | Unpack and run `Sec.exe`. |
+| **Android** | `SEC-MUO26-V1.0.apk` | Android 9+, arm64 and x86_64. |
 
-The debug APK under `client-mobile/bin/` is only a convenience copy for people browsing the source.
+The website also lists every previous build, so older versions stay downloadable.
 
 ---
 
 ## Features
 
-- **E2EE messaging** — X3DH-style session setup + Double Ratchet (PyNaCl / libsodium)
-- **Voice & video calls** (desktop) — WebRTC via aiortc (DTLS-SRTP encrypted media)
-- **Encrypted local vault** — private keys stay on your device, protected by a passphrase
-- **Anonymous mode** — temporary identity, nothing written to disk
-- **Contacts, groups, presence** — social graph lives on the relay (same trade-off as other chat apps)
+- **E2EE messaging** - X3DH session setup + Double Ratchet (libsodium via PyNaCl)
+- **Voice and video calls** - WebRTC (DTLS-SRTP encrypted media)
+  - Desktop: microphone, camera, screen share, per-device pickers
+  - Android: microphone, camera, screen share, speaker/earpiece/bluetooth
+- **Encrypted local vault** - private keys never leave the device and are
+  protected by your password (Argon2id)
+- **Recovery keys**
+  - 12-word key: resets your password, can be changed
+  - 14-word key: permanent, also lets you reset everything
+  - both are sealed with Argon2id and stored as ciphertext
+- **Backup and restore** - an encrypted account bundle (vault, sessions, avatar
+  keys, messages) you export to a file and import on another device
+- **Themes** - Midnight Blue, Royal Purple, Ember, Teal (same on both clients)
+- **Profiles, avatars, presence, contacts, blocking**
+- **Background service on Android** - stock notifications for messages and calls
+- **Anonymous mode** - temporary identity, nothing written to disk
+
+The relay never receives message content, media, or private keys.
 
 ---
 
 ## Clients
 
-| Client | Stack | Messaging | Calling |
-|--------|-------|-----------|---------|
-| **Desktop** | PySide6 + qasync | ✅ | ✅ |
-| **Mobile** | Kivy (Android via Buildozer) | ✅ | Not yet |
+| Client | Stack | Location |
+|--------|-------|----------|
+| **Windows** | Python 3, PySide6, qasync, aiortc | `client-desktop/` |
+| **Android** | Kotlin, Jetpack Compose, Chaquopy (Python core), WebRTC | `client_android_latest/` |
+| **Android (old)** | Kivy / Buildozer - superseded, kept for history | `client_mobile_outdated/` |
 
-Clients connect by default to **`wss://relay.flashchat.store`**.
+Both clients connect to **`wss://relay.flashchat.store`**.
 
 ---
 
 ## Quick start (from source)
 
-### Desktop
+### Windows
 
-```bash
+```powershell
 cd client-desktop
 python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+.venv\Scripts\activate
 pip install -r requirements.txt
 python main.py
 ```
 
-**Dependencies:** `PySide6`, `qasync`, `aiortc`, `av`, `websockets`, `pynacl`
+Build the release yourself:
 
-### Mobile (Android)
-
-Prefer the APK from the website. To build yourself:
-
-```bash
-cd client-mobile
-buildozer -v android debug
+```powershell
+pip install pyinstaller
+pyinstaller Sec.spec --noconfirm
 ```
 
-Or sideload the debug APK in `client-mobile/bin/`.
+The installer is built with Inno Setup:
 
-**Buildozer requirements:** `python3`, `kivy`, `pynacl`, `websockets`, `cffi`, `pycparser`, `certifi`  
-(Calling is not yet ported to mobile.)
+```powershell
+iscc installer\sec.iss
+```
+
+### Android
+
+```bash
+cd client_android_latest
+./gradlew :app:assembleDebug
+```
+
+The APK lands in `app/build/outputs/apk/debug/app-debug.apk`.
+Requires JDK 17, the Android SDK, and Python 3.10+ on PATH for Chaquopy.
 
 ---
 
 ## How it works
 
 ```
-You  ── encrypted message ──►  Relay  ── encrypted message ──►  Peer
-         (server can't read)              (server can't read)
+client  <-- wss (ciphertext + social graph) -->  relay  <-- wss -->  client
 ```
 
-- Clients hold the private keys and perform **all** encryption / decryption.
-- The relay only stores public prekey bundles, queues opaque ciphertext, and handles contacts, groups, and presence.
-- Private keys **never** leave your device.
-- Wire protocol (`shared/protocol.py`) contains **zero** cryptographic logic — the server only ever sees opaque base64 blobs.
-
-Crypto stack (client-side only):
-- X3DH-style session setup
-- Double Ratchet
-- XChaCha20-Poly1305 AEAD
-- X25519 / Ed25519 via PyNaCl (libsodium)
+- Each account has one identity key pair; every device holds the same identity
+  (restored from your encrypted backup) so contacts keep working across devices.
+- The relay stores: public keys, contacts, presence, ciphertext message
+  envelopes, and encrypted avatars. Nothing else.
+- Calls are peer-to-peer WebRTC. The relay only carries SDP/ICE signalling, and
+  each SDP fingerprint is signed with the caller's identity key so a relay
+  cannot silently insert itself into a call.
+- Message history is encrypted at rest with a key derived from the account
+  identity, so a backup taken on one device can be restored and merged on
+  another.
 
 ---
 
-## Project layout
+## Repository layout
 
 ```
-client-desktop/     PySide6 desktop client + calling
-  ├── main.py
-  ├── session.py
-  ├── calling.py
-  ├── theme.py
-  ├── crypto/         keygen, ratchet, vault, sodium wrapper…
-  └── network/
-
-client-mobile/      Kivy Android client
-  ├── main.py
-  ├── session.py
-  ├── calling.py      (stub / not fully ported)
-  ├── buildozer.spec
-  ├── crypto/         same crypto modules as desktop
-  └── network/
-
-server/             Dumb relay + SQLite social graph
-  ├── server.py
-  └── db/
-
-shared/             Wire protocol definitions (no crypto)
-  └── protocol.py
+client-desktop/         Windows client + Inno Setup script
+client_android_latest/  Android client (current)
+client_mobile_outdated/ Old Kivy client (no longer maintained)
+server/                 Relay (websockets + SQLite)
+shared/                 Protocol notes and shared assets
+.github/workflows/      CI: portable build, installer, APK, release
 ```
 
 ---
 
-## Security notes
+## Changelog
 
-- Message **content** is end-to-end encrypted; the relay cannot read it.
-- The relay **can** see the social graph (who you contact, groups, online status).
-- There is **no real account authentication** yet — anyone can pick a user ID. Fine for early testing; not production-hardened.
-- This is hobby / research software. Review the code yourself before trusting it with anything sensitive.
-- **Not audited.**
+See [CHANGELOG.md](CHANGELOG.md). Latest:
 
-
-## Support
-
-Even €1 helps development: **[https://ko-fi.com/securechat](https://ko-fi.com/securechat)**
-
-**Contact / bug reports**
-- rokasbutnorius12@gmail.com
-- b.rokas@yahoo.com
+### MUO26 V1.0 - Major Update Of 2026
+- Android client rewritten in Kotlin/Compose with the Python crypto core
+- Encrypted backup/restore of the whole account between devices
+- Voice/video calls on Android, including screen sharing
+- 12-word and permanent 14-word recovery keys
+- Themes shared by both clients; new app icon
+- Windows installer (Inno Setup) alongside the portable zip
+- Relay: tamper/version gate removed, announcements kept, account-exists
+  protection on signup, stale-session handling
 
 ---
 
-<p align="center">
-  <b>SEC</b> — made by Rokas Butnorius
-</p>
+## License
+
+See [LICENSE](LICENSE).

@@ -65,14 +65,88 @@ def avatar_pixmap(avatar_id: str, size: int = 36) -> QPixmap | None:
     return pixmap(f"avatar_{avatar_id}", size=size)
 
 
+try:
+    from PySide6.QtMultimedia import QSoundEffect
+    from PySide6.QtCore import QUrl
+    _AUDIO_READY = True
+except Exception:  # multimedia backend missing on this build
+    _AUDIO_READY = False
+
+_playing: list = []
+
+
 class _SilentSound:
     def stop(self):
         pass
 
 
+class _Loop:
+    def __init__(self, effect):
+        self._effect = effect
+
+    def stop(self):
+        try:
+            self._effect.stop()
+        except Exception:
+            pass
+        try:
+            _playing.remove(self._effect)
+        except ValueError:
+            pass
+
+
+def _effect(name: str, loops: int):
+    if not _AUDIO_READY:
+        return None
+    path = SOUNDS_DIR / f"{name}.wav"
+    if not path.exists():
+        return None
+    sound = QSoundEffect()
+    sound.setSource(QUrl.fromLocalFile(str(path)))
+    sound.setLoopCount(loops)
+    sound.setVolume(0.85)
+    sound.play()
+    _playing.append(sound)
+    if len(_playing) > 6:
+        for old in _playing[: len(_playing) - 6]:
+            try:
+                old.stop()
+            except Exception:
+                pass
+            _playing.remove(old)
+    return sound
+
+
 def play_sound(name: str):
-    return None
+    _effect(name, 1)
 
 
-def play_looping(name: str) -> _SilentSound:
-    return _SilentSound()
+_current_loop = None
+
+
+def stop_looping():
+    """Stop whichever looping sound is active, no matter who started it.
+
+    Two ringtones used to be able to overlap (one per incoming offer), and
+    stopping only the newest left the older one playing forever."""
+    global _current_loop
+    loop = _current_loop
+    _current_loop = None
+    if loop is not None:
+        try:
+            loop.stop()
+        except Exception:
+            pass
+
+
+def play_looping(name: str):
+    global _current_loop
+    stop_looping()
+    try:
+        sound = _effect(name, 100000)
+    except Exception as exc:
+        print(f"[assets] could not loop {name}: {exc}")
+        sound = None
+    loop = _Loop(sound) if sound is not None else _SilentSound()
+    _current_loop = loop
+    return loop

@@ -6,9 +6,9 @@ minimal -- no custom crypto logic, just convenience calls into
 well-audited primitives:
 
   - X25519          : key agreement (Diffie-Hellman)
-  - Ed25519          : signatures (signing prekeys)
+  - Ed25519         : signatures (signing prekeys)
   - XChaCha20-Poly1305 (via nacl.secret / nacl.bindings) : AEAD encryption
-  - Argon2id          : password-based key derivation (vault encryption)
+  - Argon2id        : password-based key derivation (vault encryption)
   - HKDF (via hashlib/hmac, HKDF-SHA256) : ratchet key derivation
 
 Install: pip install pynacl
@@ -18,7 +18,6 @@ import os
 import base64
 import hashlib
 import hmac as hmac_lib
-
 import nacl.utils
 import nacl.public
 import nacl.signing
@@ -32,7 +31,6 @@ import nacl.bindings
 def b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
-
 def unb64(s: str) -> bytes:
     return base64.b64decode(s.encode("ascii"))
 
@@ -43,7 +41,6 @@ def generate_x25519_keypair() -> tuple[bytes, bytes]:
     """Returns (private_bytes, public_bytes)."""
     sk = nacl.public.PrivateKey.generate()
     return bytes(sk), bytes(sk.public_key)
-
 
 def x25519_shared_secret(private_key: bytes, public_key: bytes) -> bytes:
     """Raw ECDH shared secret. Do NOT use directly as an encryption key --
@@ -60,11 +57,9 @@ def generate_ed25519_keypair() -> tuple[bytes, bytes]:
     sk = nacl.signing.SigningKey.generate()
     return bytes(sk), bytes(sk.verify_key)
 
-
 def sign(private_key: bytes, message: bytes) -> bytes:
     sk = nacl.signing.SigningKey(private_key)
     return sk.sign(message).signature
-
 
 def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     vk = nacl.signing.VerifyKey(public_key)
@@ -82,7 +77,6 @@ def aead_encrypt(key: bytes, plaintext: bytes, aad: bytes = b"") -> bytes:
     nonce = nacl.utils.random(nacl.bindings.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES)
     ct = nacl.bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(plaintext, aad, nonce, key)
     return nonce + ct
-
 
 def aead_decrypt(key: bytes, blob: bytes, aad: bytes = b"") -> bytes:
     nonce = blob[:nacl.bindings.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES]
@@ -104,6 +98,40 @@ def hkdf(input_key_material: bytes, salt: bytes, info: bytes, length: int) -> by
 
 # ---------- Argon2id (password -> vault encryption key) ----------
 
+def new_salt() -> bytes:
+    """A fresh Argon2id salt. Generating one must not cost a KDF run."""
+    return nacl.utils.random(nacl.pwhash.argon2id.SALTBYTES)
+
+
+def history_key(private_bundle: dict) -> bytes:
+    """The one history key every device of an account already shares.
+
+    Derived from the identity private key, so accounts created before this
+    existed get the same key as accounts created after it, and no device
+    ever needs a new field in its bundle."""
+    raw = (private_bundle or {}).get("identity_x25519_private")
+    if not raw:
+        raise ValueError("no identity key to derive the history key from")
+    return hkdf(unb64(raw), b"sec-history", b"history-v1", 32)
+
+
+def derive_strong_key(passphrase: str, salt: bytes | None = None) -> tuple[bytes, bytes]:
+    """Heavier Argon2id for short secrets (like a four-word key).
+
+    A four-word key is only ~32 bits, so it needs every bit of work-factor
+    that can be bought: four passes over 256 MB instead of three."""
+    if salt is None:
+        salt = new_salt()
+    key = nacl.pwhash.argon2id.kdf(
+        nacl.secret.SecretBox.KEY_SIZE,
+        passphrase.encode("utf-8"),
+        salt,
+        opslimit=nacl.pwhash.argon2id.OPSLIMIT_SENSITIVE,
+        memlimit=nacl.pwhash.argon2id.MEMLIMIT_MODERATE,
+    )
+    return key, salt
+
+
 def derive_vault_key(passphrase: str, salt: bytes | None = None) -> tuple[bytes, bytes]:
     """
     Derives a 32-byte key from a user passphrase using Argon2id
@@ -111,13 +139,15 @@ def derive_vault_key(passphrase: str, salt: bytes | None = None) -> tuple[bytes,
     Store the salt alongside the vault; NEVER store the derived key.
     """
     if salt is None:
-        salt = nacl.utils.random(nacl.pwhash.argon2id.SALTBYTES)
+        salt = new_salt()
+
+    # MODERATE = good balance of speed + security for mobile
     key = nacl.pwhash.argon2id.kdf(
         nacl.secret.SecretBox.KEY_SIZE,
         passphrase.encode("utf-8"),
         salt,
-        opslimit=nacl.pwhash.argon2id.OPSLIMIT_SENSITIVE,
-        memlimit=nacl.pwhash.argon2id.MEMLIMIT_SENSITIVE,
+        opslimit=nacl.pwhash.argon2id.OPSLIMIT_MODERATE,
+        memlimit=nacl.pwhash.argon2id.MEMLIMIT_MODERATE,
     )
     return key, salt
 
