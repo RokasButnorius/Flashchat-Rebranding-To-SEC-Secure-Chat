@@ -3,6 +3,20 @@
 All notable changes to SEC are recorded here. Versions use the app's own naming
 (`MUO26 V1.0` = Major Update Of 2026, build 1.0).
 
+## MUO26 V1.0.1 - 2026-12-20
+
+### Relay (server)
+- Protocol gate: `hello` and `register` must carry `"proto": 2`. Connections
+  from older clients are answered with `update_required` and closed, so old
+  builds cannot register or sign in any more.
+- Fixed `get_recovery` crashing with a missing `time` import.
+- Relayed source synced to the version running in production (recovery keys,
+  session reset, group avatars, admin tools).
+
+### Clients
+- Desktop and Android send `"proto": 2` in `hello` and `register`.
+- Version bumped to MUO26 V1.0.1 (Android versionCode 2, installer SECSetup-1.0.1).
+
 ## MUO26 V1.0 - 2026-12-13
 
 Major update of 2026.

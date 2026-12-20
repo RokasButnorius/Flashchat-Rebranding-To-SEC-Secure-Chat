@@ -42,7 +42,7 @@ from assets import play_sound, play_looping
 from theme import (stylesheet, load_theme, save_theme, theme_names,
                    theme_label, avatar_color, ACCENT)
 
-APP_VERSION = "MUO26 V1.0"
+APP_VERSION = "MUO26 V1.0.1"
 UI_STATE = {"theme": "default"}
 from session import GuiSession, BUILT_IN_AVATARS, DATA_DIR
 from crypto.vault import VaultError

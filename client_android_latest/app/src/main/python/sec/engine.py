@@ -194,7 +194,7 @@ async def _after_connect(session):
 # --------------------------------------------------------------------------
 
 def version():
-    return "MUO26 V1.0"
+    return "MUO26 V1.0.1"
 
 
 def configure(data_dir: str) -> dict:

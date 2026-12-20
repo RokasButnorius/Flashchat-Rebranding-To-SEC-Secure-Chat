@@ -26,6 +26,16 @@ def init_db():
         conn.commit()
     except Exception:
         pass
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN avatar_version INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+    except Exception:
+        pass
+    try:
+        conn.execute("ALTER TABLE groups ADD COLUMN avatar_version INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+    except Exception:
+        pass
     conn.close()
 
 
@@ -119,6 +129,50 @@ def update_profile(user_id: str, bio: Optional[str] = None, avatar_id: Optional[
             conn.execute("UPDATE users SET avatar_id = ? WHERE id = ?", (avatar_id, user_id))
 
 
+def get_avatar_version(user_id: str) -> int:
+    """Version of the user's uploaded (already encrypted) profile picture.
+    0 means "none uploaded"."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT avatar_version FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
+            return 0
+        try:
+            return int(row["avatar_version"] or 0)
+        except (KeyError, IndexError, TypeError):
+            return 0
+
+
+def bump_avatar_version(user_id: str) -> int:
+    """Store a new picture version and return it. Callers use it in the
+    filename, so a replacement never races with someone downloading the
+    previous picture."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT avatar_version FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        current = 0
+        if row is not None:
+            try:
+                current = int(row["avatar_version"] or 0)
+            except (KeyError, IndexError, TypeError):
+                current = 0
+        nxt = current + 1
+        conn.execute(
+            "UPDATE users SET avatar_version = ? WHERE id = ?", (nxt, user_id)
+        )
+        return nxt
+
+
+def clear_avatar_version(user_id: str) -> int:
+    """User removed their picture: reset to 0 so everyone falls back to the
+    built-in avatar."""
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET avatar_version = 0 WHERE id = ?", (user_id,))
+    return 0
+
+
 def get_profile(user_id: str) -> Optional[dict]:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -133,7 +187,7 @@ def touch_last_seen(user_id: str):
 def search_users(query: str, exclude_user_id: str, limit: int = 20) -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, bio, avatar_id, is_anonymous FROM users "
+            "SELECT id, bio, avatar_id, avatar_version, is_anonymous FROM users "
             "WHERE id LIKE ? AND id != ? AND is_anonymous = 0 LIMIT ?",
             (f"%{query}%", exclude_user_id, limit),
         ).fetchall()
@@ -159,8 +213,48 @@ def remove_contact(owner_id: str, contact_id: str):
 def list_contacts(owner_id: str) -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute(
-            """SELECT u.id, u.bio, u.avatar_id, u.last_seen FROM contacts c
-               JOIN users u ON u.id = c.contact_id WHERE c.owner_id = ?""",
+            """SELECT u.id, u.bio, u.avatar_id, u.avatar_version, u.last_seen
+               FROM contacts c JOIN users u ON u.id = c.contact_id
+               WHERE c.owner_id = ?""",
+            (owner_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def block_user(owner_id: str, blocked_id: str):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO blocks (owner_id, blocked_id, blocked_at) VALUES (?, ?, ?)",
+            (owner_id, blocked_id, time.time()),
+        )
+
+
+def unblock_user(owner_id: str, blocked_id: str):
+    with get_conn() as conn:
+        conn.execute(
+            "DELETE FROM blocks WHERE owner_id = ? AND blocked_id = ?",
+            (owner_id, blocked_id),
+        )
+
+
+def is_blocked(owner_id: str, blocked_id: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM blocks WHERE owner_id = ? AND blocked_id = ?",
+            (owner_id, blocked_id),
+        ).fetchone()
+        return row is not None
+
+
+def is_blocked_either(a: str, b: str) -> bool:
+    return is_blocked(a, b) or is_blocked(b, a)
+
+
+def list_blocked(owner_id: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT u.id FROM blocks b JOIN users u ON u.id = b.blocked_id
+               WHERE b.owner_id = ? ORDER BY b.blocked_at DESC""",
             (owner_id,),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -174,6 +268,74 @@ def get_watchers(user_id: str) -> list[str]:
         return [r["owner_id"] for r in rows]
 
 
+def set_recovery(user_id: str, kind: str, salt: str, sealed: str) -> bool:
+    """Store a sealed key bundle. 'two_step' is write-once: once set it can
+    never be replaced or removed (except with the account)."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM account_recovery WHERE user_id = ? AND kind = ?",
+            (user_id, kind),
+        ).fetchone()
+        if row:
+            if kind == "two_step":
+                return False
+            conn.execute(
+                "UPDATE account_recovery SET salt = ?, sealed = ?, created_at = ? "
+                "WHERE user_id = ? AND kind = ?",
+                (salt, sealed, time.time(), user_id, kind),
+            )
+            return True
+        conn.execute(
+            "INSERT INTO account_recovery (user_id, kind, salt, sealed, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (user_id, kind, salt, sealed, time.time()),
+        )
+        return True
+
+
+def get_recovery(user_id: str, kind: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT salt, sealed, created_at FROM account_recovery "
+            "WHERE user_id = ? AND kind = ?",
+            (user_id, kind),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "kind": kind,
+            "salt": row["salt"],
+            "sealed": row["sealed"],
+            "created_at": row["created_at"],
+        }
+
+
+def has_recovery(user_id: str, kind: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM account_recovery WHERE user_id = ? AND kind = ?",
+            (user_id, kind),
+        ).fetchone() is not None
+
+
+def identity_conflict(user_id: str, identity_pubkey: str) -> bool:
+    """True when this user exists with different identity keys.
+
+    Signing up with an existing name would otherwise replace the real
+    account's keys and lock the owner out, so the relay refuses it and the
+    client is told to sign in instead.
+    """
+    with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+            return False
+        rows = conn.execute(
+            "SELECT identity_pubkey FROM devices WHERE user_id = ?", (user_id,)
+        ).fetchall()
+        if not rows:
+            return False
+        return all(row["identity_pubkey"] != identity_pubkey for row in rows)
+
+
 def register_device(
     user_id: str,
     identity_pubkey: str,
@@ -183,8 +345,43 @@ def register_device(
     one_time_prekeys: list[str],
 ) -> str:
     get_or_create_user(user_id)
-    device_id = str(uuid.uuid4())
     with get_conn() as conn:
+        current = conn.execute(
+            "SELECT * FROM devices WHERE user_id = ? ORDER BY registered_at DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+
+        if current and current["identity_pubkey"] == identity_pubkey:
+            # The same identity signing in again: keep its row and its
+            # prekeys, just make it the newest one. Replacing the row would
+            # hand out keys that were already used, which is worse than
+            # having none left.
+            device_id = current["id"]
+            conn.execute(
+                "UPDATE devices SET identity_ed25519_pubkey = ?, signed_prekey = ?, "
+                "signed_prekey_sig = ?, registered_at = ? WHERE id = ?",
+                (identity_ed25519_pubkey, signed_prekey, signed_prekey_sig, time.time(), device_id),
+            )
+            known = {
+                r["pubkey"] for r in conn.execute(
+                    "SELECT pubkey FROM one_time_prekeys WHERE device_id = ?", (device_id,)
+                ).fetchall()
+            }
+            for pk in one_time_prekeys:
+                if pk not in known:
+                    conn.execute(
+                        "INSERT INTO one_time_prekeys (device_id, pubkey, used) VALUES (?, ?, 0)",
+                        (device_id, pk),
+                    )
+            return device_id
+
+        # Different identity key: the rows already there can never be used
+        # again, because a bundle request only ever reads the newest one.
+        for row in conn.execute("SELECT id FROM devices WHERE user_id = ?", (user_id,)).fetchall():
+            conn.execute("DELETE FROM one_time_prekeys WHERE device_id = ?", (row["id"],))
+        conn.execute("DELETE FROM devices WHERE user_id = ?", (user_id,))
+
+        device_id = str(uuid.uuid4())
         conn.execute(
             """INSERT INTO devices (id, user_id, identity_pubkey, identity_ed25519_pubkey,
                signed_prekey, signed_prekey_sig, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
@@ -274,6 +471,75 @@ def list_user_groups(user_id: str) -> list[dict]:
             (user_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_group(group_id: str) -> Optional[dict]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def is_group_member(group_id: str, user_id: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, user_id),
+        ).fetchone()
+        return bool(row)
+
+
+def add_group_member(group_id: str, user_id: str) -> bool:
+    """Returns True when the user was not already in the group."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)",
+            (group_id, user_id, time.time()),
+        )
+        return cur.rowcount > 0
+
+
+def remove_group_member(group_id: str, user_id: str) -> bool:
+    """Leaves the group. An empty group is deleted along with its queued
+    messages, so no orphan rows keep piling up."""
+    with get_conn() as conn:
+        conn.execute(
+            "DELETE FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, user_id),
+        )
+        left = conn.execute(
+            "SELECT 1 FROM group_members WHERE group_id = ? LIMIT 1", (group_id,)
+        ).fetchone()
+        if not left:
+            conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+            conn.execute("DELETE FROM message_queue WHERE group_id = ?", (group_id,))
+        return True
+
+
+def get_group_avatar_version(group_id: str) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT avatar_version FROM groups WHERE id = ?", (group_id,)
+        ).fetchone()
+        return int(row["avatar_version"] or 0) if row else 0
+
+
+def bump_group_avatar_version(group_id: str) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT avatar_version FROM groups WHERE id = ?", (group_id,)
+        ).fetchone()
+        nxt = (int(row["avatar_version"] or 0) + 1) if row else 1
+        conn.execute(
+            "UPDATE groups SET avatar_version = ? WHERE id = ?", (nxt, group_id)
+        )
+        return nxt
+
+
+def clear_group_avatar_version(group_id: str):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE groups SET avatar_version = 0 WHERE id = ?", (group_id,)
+        )
 
 
 def enqueue_message(envelope: dict):

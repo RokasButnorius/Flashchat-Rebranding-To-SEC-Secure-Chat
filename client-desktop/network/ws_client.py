@@ -11,6 +11,8 @@ import json
 import ssl
 import websockets
 
+CLIENT_PROTO = 2
+
 
 class RelayClient:
     def __init__(self, url: str, user_id: str):
@@ -45,7 +47,10 @@ class RelayClient:
             connect_kwargs["ssl"] = ssl_context
 
         self.ws = await websockets.connect(self.url, **connect_kwargs)
-        await self.ws.send(json.dumps({"type": "hello", "user_id": self.user_id, "is_anonymous": is_anonymous}))
+        await self.ws.send(json.dumps({
+            "type": "hello", "user_id": self.user_id,
+            "is_anonymous": is_anonymous, "proto": CLIENT_PROTO,
+        }))
         asyncio.create_task(self._listen())
 
     async def _send(self, payload: str):
@@ -99,6 +104,7 @@ class RelayClient:
         await self._send(json.dumps({
             "type": "register",
             "user_id": self.user_id,
+            "proto": CLIENT_PROTO,
             **public_registration,
         }))
 

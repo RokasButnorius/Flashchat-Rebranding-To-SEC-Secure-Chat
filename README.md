@@ -2,7 +2,7 @@
 
 **End-to-end encrypted messaging and calling for Windows and Android.**
 
-Project started 2026-06 · Current release **MUO26 V1.0** (Major Update Of 2026)
+Project started 2026-06 · Current release **MUO26 V1.0.1** (Major Update Of 2026)
 Made by [Rokas Butnorius](https://github.com/RokasButnorius)
 
 Desktop and mobile clients talk to a **dumb relay**: it stores ciphertext and the
@@ -21,7 +21,7 @@ Everything is on the website: **https://flashchat.store**
 |----------|-------|-------|
 | **Windows** | Installer (`SECSetup-*.exe`) | Per-user install, shortcuts, uninstaller. No admin needed. |
 | **Windows** | Portable (`Sec-*-win64.zip`) | Unpack and run `Sec.exe`. |
-| **Android** | `SEC-MUO26-V1.0.apk` | Android 9+, arm64 and x86_64. |
+| **Android** | `SEC-MUO26-V1.0.1.apk` | Android 9+, arm64 and x86_64. |
 
 The website also lists every previous build, so older versions stay downloadable.
 
@@ -134,6 +134,12 @@ shared/                 Protocol notes and shared assets
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md). Latest:
+
+### MUO26 V1.0.1 - 2026-12-20
+- Relay protocol gate: outdated clients that do not send the current protocol
+  version are refused at connect, so old builds can no longer sign up or sign in
+- Recovery-key lookups fixed on the relay (missing clock import)
+- Desktop and Android clients send protocol version 2 on connect and register
 
 ### MUO26 V1.0 - Major Update Of 2026
 - Android client rewritten in Kotlin/Compose with the Python crypto core

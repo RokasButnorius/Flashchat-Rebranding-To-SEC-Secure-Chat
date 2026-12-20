@@ -11,6 +11,8 @@ import json
 import ssl
 import websockets
 
+CLIENT_PROTO = 2
+
 
 class RelayClient:
     def __init__(self, url: str, user_id: str):
@@ -61,6 +63,7 @@ class RelayClient:
         await self.ws.send(json.dumps({
             "type": "hello", "user_id": self.user_id,
             "is_anonymous": self._is_anonymous,
+            "proto": CLIENT_PROTO,
         }))
 
     async def close(self):
@@ -127,6 +130,7 @@ class RelayClient:
         await self.ws.send(json.dumps({
             "type": "register",
             "user_id": self.user_id,
+            "proto": CLIENT_PROTO,
             **public_registration,
         }))
 

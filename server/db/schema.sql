@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS users (
     avatar_id       TEXT DEFAULT 'default',
     is_anonymous    INTEGER NOT NULL DEFAULT 0,
     is_dev          INTEGER NOT NULL DEFAULT 0,
+    avatar_version  INTEGER NOT NULL DEFAULT 0,
     last_seen       REAL,
     created_at      REAL NOT NULL
 );
@@ -46,6 +47,13 @@ CREATE TABLE IF NOT EXISTS contacts (
     PRIMARY KEY (owner_id, contact_id)
 );
 
+CREATE TABLE IF NOT EXISTS blocks (
+    owner_id        TEXT NOT NULL,
+    blocked_id      TEXT NOT NULL,
+    blocked_at      REAL NOT NULL,
+    PRIMARY KEY (owner_id, blocked_id)
+);
+
 CREATE TABLE IF NOT EXISTS groups (
     id              TEXT PRIMARY KEY,
     name            TEXT NOT NULL,
@@ -59,6 +67,15 @@ CREATE TABLE IF NOT EXISTS group_members (
     user_id         TEXT NOT NULL,
     joined_at       REAL NOT NULL,
     PRIMARY KEY (group_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS account_recovery (
+    user_id         TEXT NOT NULL,
+    kind            TEXT NOT NULL,          -- 'two_step' (permanent) or 'phrase'
+    salt            TEXT NOT NULL,          -- base64, Argon2id salt
+    sealed          TEXT NOT NULL,          -- base64, the key bundle sealed with the key
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (user_id, kind)
 );
 
 CREATE INDEX IF NOT EXISTS idx_queue_recipient ON message_queue(recipient_id, delivered);
