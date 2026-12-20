@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- Debug builds only: lets the app talk to a plain ws:// relay running on
-     your PC (10.0.2.2 from the emulator) while developing. Release builds
-     keep cleartext blocked and only speak wss://. -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:usesCleartextTraffic="true" />
-</manifest>

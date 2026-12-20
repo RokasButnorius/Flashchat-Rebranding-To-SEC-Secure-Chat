@@ -159,8 +159,9 @@ class RelayClient:
         await self.ws.send(json.dumps({"type": "ack", "envelope_id": envelope_id}))
 
     async def send_signal(self, kind: str, to_user: str, payload: str):
+        msg_type = "rtc_ice_candidate" if kind == "ice" else f"rtc_{kind}"
         await self.ws.send(json.dumps({
-            "type": f"rtc_{kind}", "to_user": to_user, "from_user": self.user_id, "payload": payload,
+            "type": msg_type, "to_user": to_user, "from_user": self.user_id, "payload": payload,
         }))
 
     async def send_session_reset(self, to_user: str):

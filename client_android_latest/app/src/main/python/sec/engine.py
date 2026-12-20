@@ -194,7 +194,7 @@ async def _after_connect(session):
 # --------------------------------------------------------------------------
 
 def version():
-    return "MUO26 V1.0.1"
+    return "MUO26 V1.1"
 
 
 def configure(data_dir: str) -> dict:
@@ -621,6 +621,26 @@ def recover_account(user_id: str, phrase: str, new_password: str) -> dict:
 
 
 
+def _device_specific_file(name: str) -> bool:
+    """Files that belong to one install and must never travel in an account
+    bundle: device id, stay-signed-in blobs and cloud tokens."""
+    return (name.endswith("_backup.json")
+            or name.endswith("_remember.bin")
+            or name.endswith("_device_id.txt")
+            or "google_token" in name
+            or "dropbox_token" in name
+            or "_google" in name)
+
+
+def _clear_remember_blobs(safe: str) -> None:
+    from sec.session import DATA_DIR
+    for suffix in ("vault_remember.bin", "sessions_remember.bin"):
+        try:
+            (DATA_DIR / f"{safe}_{suffix}").unlink()
+        except OSError:
+            pass
+
+
 def export_data() -> dict:
     from sec.session import DATA_DIR, _safe_filename
     import base64
@@ -632,7 +652,7 @@ def export_data() -> dict:
     for path in DATA_DIR.glob(f"{safe}_*"):
         if not path.is_file():
             continue
-        if path.name.startswith(f"{safe}_google") or path.name == f"{safe}_backup.json":
+        if _device_specific_file(path.name):
             continue
         try:
             files[path.name] = base64.b64encode(path.read_bytes()).decode("ascii")
@@ -714,6 +734,8 @@ def import_data_with_password(payload_json: str, password: str) -> dict:
             continue
         if not name.startswith(safe + "_") or "/" in name or "\\" in name:
             continue
+        if _device_specific_file(name):
+            continue
         try:
             raw = base64.b64decode(encoded)
         except Exception:
@@ -723,6 +745,7 @@ def import_data_with_password(payload_json: str, password: str) -> dict:
         written += 1
     if written == 0:
         return {"ok": False, "error": "backup contained no usable files"}
+    _clear_remember_blobs(safe)
     return {"ok": True, "user_id": user_id, "error": None}
 
 
@@ -761,6 +784,8 @@ def import_data(payload_json: str) -> dict:
             continue
         if not name.startswith(safe + "_") or "/" in name or "\\" in name:
             continue
+        if _device_specific_file(name):
+            continue
         try:
             raw = base64.b64decode(encoded)
         except Exception:
@@ -770,6 +795,7 @@ def import_data(payload_json: str) -> dict:
         written += 1
     if written == 0:
         return {"ok": False, "error": "backup contained no usable files"}
+    _clear_remember_blobs(safe)
     return {"ok": True, "user_id": user_id, "error": None}
 
 
@@ -924,7 +950,7 @@ def merge_history(blob_text: str) -> dict:
     """Merge another device's history envelope into this device's file.
 
     Same shared key, so this works without the password and without the
-    relay: it is the Google Drive sync path."""
+    relay: it is the Dropbox / folder sync path."""
     path = _history_file()
     key = _history_key()
     if path is None or key is None:
@@ -946,9 +972,20 @@ def merge_history(blob_text: str) -> dict:
         except Exception:
             local = []
 
-    seen = {m.get("id") for m in local if isinstance(m, dict)}
+    def _ms(record):
+        if not isinstance(record, dict):
+            return record
+        ts = record.get("ts")
+        if isinstance(ts, (int, float)) and 0 < ts < 100_000_000_000:
+            record = dict(record)
+            record["ts"] = ts * 1000
+        return record
+
+    local = [_ms(m) for m in local if isinstance(m, dict)]
+    seen = {m.get("id") for m in local}
     added = 0
-    for record in remote:
+    for raw in remote:
+        record = _ms(raw)
         if not isinstance(record, dict):
             continue
         rid = record.get("id")

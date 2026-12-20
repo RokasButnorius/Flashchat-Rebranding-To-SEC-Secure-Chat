@@ -2,7 +2,7 @@
 client-desktop/history.py
 
 Encrypted local message history, plus a self-contained encrypted export
-that the optional Google Drive backup uploads.
+that the optional Dropbox or folder backup uploads.
 
 Why this exists: the GUI used to keep chat history in a plain in-memory
 dict (main.py's ``self.chat_history``), so every message vanished as soon
@@ -67,6 +67,7 @@ class MessageStore:
         # salts (i.e. imports) for the lifetime of this login.
         self._key_cache: dict[bytes, bytes] = {}
         self._alt_keys: list[bytes] = []
+        self._shared_key = False
 
     # ------------------------------------------------------------------
     # Key handling
@@ -95,6 +96,7 @@ class MessageStore:
         self._key = key
         self._passphrase = passphrase
         self._key_cache = {self._salt: key}
+        self._shared_key = False
 
     def unlock_with_key(self, key: bytes, alt_keys: list[bytes] | None = None) -> None:
         """Use the account's shared history key (from the vault bundle)
@@ -104,12 +106,14 @@ class MessageStore:
         self._passphrase = None
         self._key_cache = {b"": key}
         self._alt_keys = list(alt_keys or [])
+        self._shared_key = True
 
     def lock(self) -> None:
         self._key = None
         self._salt = None
         self._passphrase = None
         self._key_cache = {}
+        self._shared_key = False
         self.messages = []
 
     # ------------------------------------------------------------------
@@ -134,7 +138,8 @@ class MessageStore:
                         self.messages = self._decrypt_envelope(envelope, alt)
                     except MessageStoreError:
                         continue
-                    self._key = alt
+                    # Only used the old key to read; rewrite the file under
+                    # the shared history key so other devices can open it.
                     self.save()
                     break
                 else:
@@ -236,7 +241,8 @@ class MessageStore:
 
     def merge_envelope(self, text: str) -> int:
         """Merge another device's envelope into this store. Returns the
-        number of messages that were new."""
+        number of messages that were new, or -1 if the envelope could not
+        be opened (wrong key or damaged)."""
         if not self.enabled or not text:
             return 0
         try:
@@ -244,7 +250,7 @@ class MessageStore:
             remote = self._decrypt_envelope(envelope, self._key)
         except Exception as e:
             print(f"[history] could not merge remote history: {e}")
-            return 0
+            return -1
         known = {m.get("id") for m in self.messages}
         added = 0
         for record in remote:
@@ -381,7 +387,7 @@ class MessageStore:
             "app": APP_TAG,
             "kind": KIND,
             "version": VERSION,
-            "kdf": "argon2id",
+            "kdf": "shared" if not salt else "argon2id",
             "salt": sw.b64(salt or b""),
             "blob": sw.b64(blob),
         }
@@ -435,6 +441,8 @@ def _clean_record(rec) -> dict | None:
         ts = float(rec.get("ts") or 0.0)
     except (TypeError, ValueError):
         ts = 0.0
+    if ts > 100_000_000_000:
+        ts /= 1000.0
     rid = rec.get("id")
     if not isinstance(rid, str) or not rid:
         # Older/foreign records may lack an id; derive a stable one so the

@@ -77,7 +77,12 @@ fun LoginScreen(state: AppState) {
     var remember by remember { mutableStateOf(true) }
     var showPassphrase by remember { mutableStateOf(false) }
     var showRecovery by remember { mutableStateOf(false) }
+    var showDropboxRestore by remember { mutableStateOf(false) }
     var pendingImport by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.prefillUser) {
+        if (state.prefillUser.isNotBlank()) user = state.prefillUser
+    }
     val backupContext = LocalContext.current
     val backupScope = rememberCoroutineScope()
 
@@ -262,6 +267,19 @@ fun LoginScreen(state: AppState) {
                             .clickable { importLauncher.launch(arrayOf("application/json")) }
                             .padding(vertical = 4.dp),
                     )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "New device? Restore from Dropbox",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Blue,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                state.clearLoginRestoreStatus()
+                                showDropboxRestore = true
+                            }
+                            .padding(vertical = 4.dp),
+                    )
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "Forgot your password? Use a recovery key",
@@ -355,6 +373,99 @@ fun LoginScreen(state: AppState) {
             }
 
             Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    if (showRecovery) {
+        RecoveryDialog(state) { showRecovery = false }
+    }
+    pendingImport?.let { text ->
+        ImportBackupDialog(
+            onDismiss = { pendingImport = null },
+            onImport = { password ->
+                state.importBackup(text, password)
+                pendingImport = null
+            },
+        )
+    }
+    if (showDropboxRestore) {
+        DropboxRestoreDialog(
+            state = state,
+            initialUser = user,
+            onDismiss = { showDropboxRestore = false },
+            onRestored = { name, pass ->
+                user = name
+                passphrase = pass
+                showDropboxRestore = false
+            },
+        )
+    }
+}
+
+
+@Composable
+private fun DropboxRestoreDialog(
+    state: AppState,
+    initialUser: String,
+    onDismiss: () -> Unit,
+    onRestored: (String, String) -> Unit,
+) {
+    var user by remember { mutableStateOf(initialUser) }
+    var password by remember { mutableStateOf("") }
+    Dialog(onDismissRequest = { if (!state.dropboxLoginBusy) onDismiss() }) {
+        NeoCard(shadow = 3.dp, contentPadding = PaddingValues(20.dp)) {
+            Text("Restore from Dropbox", style = MaterialTheme.typography.titleLarge, color = Ink)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "On a new device? Sign in to the Dropbox account that holds your backup. " +
+                    "SEC downloads the encrypted backup, unlocks it with the password this " +
+                    "account had, and puts your keys and messages on this device.",
+                style = MaterialTheme.typography.bodySmall,
+                color = InkSoft,
+            )
+            Spacer(Modifier.height(14.dp))
+            SecTextField(
+                value = user,
+                onValueChange = { user = it },
+                placeholder = "Username",
+            )
+            Spacer(Modifier.height(10.dp))
+            SecTextField(
+                value = password,
+                onValueChange = { password = it },
+                placeholder = "Password the account had",
+                password = true,
+            )
+            if (state.dropboxLoginStatus.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    state.dropboxLoginStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkSoft,
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            GradientButton(
+                text = if (state.dropboxLoginBusy) "Restoring..." else "Restore from Dropbox",
+                onClick = {
+                    state.restoreFromDropboxAtLogin(user, password) { restored ->
+                        onRestored(restored, password)
+                    }
+                },
+                enabled = !state.dropboxLoginBusy,
+                loading = state.dropboxLoginBusy,
+                height = 48.dp,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "Cancel",
+                style = MaterialTheme.typography.labelMedium,
+                color = InkDim,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { if (!state.dropboxLoginBusy) onDismiss() }
+                    .padding(vertical = 6.dp),
+            )
         }
     }
 }

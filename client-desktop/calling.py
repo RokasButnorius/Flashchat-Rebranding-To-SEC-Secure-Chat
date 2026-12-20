@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCConfiguration, RTCIceServer
+from aiortc.sdp import candidate_from_sdp
 from aiortc.contrib.media import MediaPlayer, MediaRelay
 from aiortc.mediastreams import (AudioFrame, VideoFrame, MediaStreamError,
                                  MediaStreamTrack)
@@ -98,8 +99,7 @@ _LOG_PATH = None
 def _log_path() -> Path:
     global _LOG_PATH
     if _LOG_PATH is None:
-        base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-        folder = base / "test-data"
+        folder = Path.home() / ".privacy-messenger"
         try:
             folder.mkdir(parents=True, exist_ok=True)
         except Exception:
@@ -109,7 +109,7 @@ def _log_path() -> Path:
 
 
 def log(message: str) -> None:
-    """Console output plus a timestamped line in test-data/call.log."""
+    """Console output plus a timestamped line in call.log."""
     print(f"[calling] {message}")
     try:
         with _LOG_LOCK:
@@ -135,11 +135,11 @@ def log(message: str) -> None:
 try:
     from aiortc.codecs import vpx as _vpx
 
-    # Enough for a sharp 720p picture, and low enough that a share does not
-    # flood a home upload. The receiver's bandwidth estimate can still pull
-    # the actual rate down below this.
-    _vpx.DEFAULT_BITRATE = 1_200_000
-    _vpx.MAX_BITRATE = 3_000_000
+    # Enough for sharp 1080p screen text, and low enough that a share does
+    # not flood a home upload. The receiver's bandwidth estimate can still
+    # pull the actual rate down below this.
+    _vpx.DEFAULT_BITRATE = 2_000_000
+    _vpx.MAX_BITRATE = 6_000_000
 except Exception as e:            # pragma: no cover
     print(f"[calling] could not adjust video encoder limits: {e}")
 
@@ -1433,7 +1433,7 @@ class CallManager:
     Windows) -- this targets Windows since that's the deployment target.
     """
 
-    def __init__(self, session, on_remote_track=None, on_call_ended=None, on_state_change=None, on_video_frame=None):
+    def __init__(self, session, on_remote_track=None, on_call_ended=None, on_state_change=None, on_video_frame=None, on_link_quality=None):
         self.session = session
         self.pc: RTCPeerConnection | None = None
         self.peer_id: str | None = None
@@ -1442,6 +1442,19 @@ class CallManager:
         self.on_call_ended = on_call_ended
         self.on_state_change = on_state_change   # callback(state: str)
         self.on_video_frame = on_video_frame     # callback(PIL.Image)
+        self.on_link_quality = on_link_quality   # callback(label: str)
+        self._stats_task: asyncio.Task | None = None
+        self._link_tier = 0
+        self._pending_tier = 0
+        self._pending_tier_count = 0
+        self._share_quality_base = "720p"
+        self._share_fps_base = 24
+        self._last_in_lost = 0
+        self._last_in_recv = 0
+        self._last_out_frames = -1
+        self._last_out_at = 0.0
+        self._last_vid_frames = -1
+        self._last_vid_at = 0.0
         self._relay = MediaRelay()
         self.last_media_error: str | None = None
         self._pending_ice: list = []
@@ -1536,6 +1549,18 @@ class CallManager:
 
         self._watchdog_task = asyncio.ensure_future(self._connection_timeout_watchdog(pc))
         self._video_task = asyncio.ensure_future(self._video_maintenance())
+        if self._stats_task and not self._stats_task.done():
+            self._stats_task.cancel()
+        self._link_tier = 0
+        self._pending_tier = 0
+        self._pending_tier_count = 0
+        self._last_in_lost = 0
+        self._last_in_recv = 0
+        self._last_out_frames = -1
+        self._last_out_at = 0.0
+        self._last_vid_frames = -1
+        self._last_vid_at = 0.0
+        self._stats_task = asyncio.ensure_future(self._link_stats_loop(pc))
         return pc
 
     async def _connection_timeout_watchdog(self, pc: RTCPeerConnection, timeout: float = 20.0):
@@ -1708,6 +1733,8 @@ class CallManager:
 
     async def start_call(self, peer_id: str, mic_device=None, camera_device: str = None,
                           speaker_device=None, with_video: bool = True):
+        self._ending = False
+        self._connected_once = False
         self.speaker_device = speaker_device
         self.pc = self._new_pc(peer_id)
         self._pending_ice.clear()
@@ -1719,6 +1746,7 @@ class CallManager:
         self._add_local_media(
             self.pc, mic_device if mic_device is not None else None,
             camera_device if with_video else None,
+            with_video=with_video,
             with_system_audio=False,
         )
 
@@ -1750,6 +1778,8 @@ class CallManager:
         """Answer a call with this side's own microphone, computer audio and
         camera, mirroring start_call's device resolution so both peers send
         media."""
+        self._ending = False
+        self._connected_once = False
         self.speaker_device = speaker_device
         data = json.loads(payload)
         offer = RTCSessionDescription(sdp=data["sdp"], type=data["type"])
@@ -1770,7 +1800,6 @@ class CallManager:
             raise CallSecurityError(f"SECURITY: call fingerprint signature invalid for {from_user} -- possible MITM, refusing")
 
         self.pc = self._new_pc(from_user)
-        self._pending_ice.clear()
         await self.pc.setRemoteDescription(offer)
         await self._flush_pending_ice()
 
@@ -1806,6 +1835,7 @@ class CallManager:
             "sdp": self.pc.localDescription.sdp, "type": self.pc.localDescription.type,
             "fingerprint_sig": answer_signature,
         }))
+        log("answer sent")
 
     async def handle_answer(self, payload: str, from_user: str = None):
         if not self.pc:
@@ -1831,11 +1861,14 @@ class CallManager:
 
         await self.pc.setRemoteDescription(answer)
         await self._flush_pending_ice()
+        log("remote answer applied")
 
     async def _flush_pending_ice(self):
         if self.pc is None:
             return
         pending, self._pending_ice = self._pending_ice, []
+        if pending:
+            log(f"adding {len(pending)} queued ICE candidate(s)")
         for candidate in pending:
             try:
                 await self.pc.addIceCandidate(candidate)
@@ -1844,27 +1877,148 @@ class CallManager:
 
     async def handle_ice(self, payload: str):
         # aiortc puts its own candidates into the SDP, but the mobile client
-        # trickles them separately. Drop them and the call never connects.
-        if self.pc is None:
-            return
+        # trickles them separately. Candidates start arriving while the
+        # overlay is still ringing (before handle_offer exists a pc), so keep
+        # them queued until the remote description is in place.
         try:
             data = json.loads(payload)
         except Exception:
             return
-        candidate = RTCIceCandidate(
-            sdp=data.get("candidate") or "",
-            sdpMid=data.get("sdpMid"),
-            sdpMLineIndex=data.get("sdpMLineIndex"),
-        )
-        if not candidate.sdp:
+        line = (data.get("candidate") or "").strip()
+        if line.startswith("candidate:"):
+            line = line[len("candidate:"):]
+        if not line:
             return
-        if self.pc.remoteDescription is None:
+        try:
+            candidate = candidate_from_sdp(line)
+        except Exception as e:
+            log(f"could not parse ICE candidate from peer: {e}")
+            return
+        candidate.sdpMid = data.get("sdpMid")
+        candidate.sdpMLineIndex = data.get("sdpMLineIndex")
+        log(f"remote ICE candidate: {line}")
+        if self.pc is None or self.pc.remoteDescription is None:
             self._pending_ice.append(candidate)
             return
         try:
             await self.pc.addIceCandidate(candidate)
         except Exception as e:
             log(f"could not add ICE candidate from peer: {e}")
+
+    # ------------------------------------------------------------------
+    # Connection quality: watch RTT / packet loss, tell the UI, and ease
+    # the outgoing screen share down so the picture stays smooth.
+    # ------------------------------------------------------------------
+
+    async def _link_stats_loop(self, pc: RTCPeerConnection):
+        await asyncio.sleep(1.5)
+        while self.pc is pc and pc.connectionState != "closed":
+            try:
+                stats = await pc.getStats()
+                self._process_link_stats(stats)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log(f"call stats failed: {e}")
+            await asyncio.sleep(2.0)
+
+    def _process_link_stats(self, stats):
+        rtt = -1.0
+        loss = -1.0
+        inbound_lost = 0
+        inbound_recv = 0
+        for s in stats.values():
+            kind = getattr(s, "kind", "")
+            if s.type == "remote-inbound-rtp":
+                rt = getattr(s, "roundTripTime", None)
+                if rt is not None and rt > 0:
+                    rtt = rt if rtt < 0 else max(rtt, rt)
+                fl = getattr(s, "fractionLost", None)
+                if fl is not None and fl >= 0:
+                    loss = fl if loss < 0 else max(loss, fl)
+            elif s.type == "inbound-rtp" and kind == "video":
+                inbound_lost += int(getattr(s, "packetsLost", 0) or 0)
+                inbound_recv += int(getattr(s, "packetsReceived", 0) or 0)
+        d_lost = inbound_lost - self._last_in_lost
+        d_recv = inbound_recv - self._last_in_recv
+        self._last_in_lost = inbound_lost
+        self._last_in_recv = inbound_recv
+        if d_recv + max(0, d_lost) >= 20:
+            in_loss = max(0, d_lost) / float(d_recv + max(0, d_lost))
+            if in_loss > loss:
+                loss = in_loss
+
+        raw = 0
+        if (rtt >= 0 and rtt > 0.45) or (loss >= 0 and loss > 0.10):
+            raw = 2
+        elif (rtt >= 0 and rtt > 0.22) or (loss >= 0 and loss > 0.04):
+            raw = 1
+
+        changed = False
+        if raw == self._link_tier:
+            self._pending_tier = raw
+            self._pending_tier_count = 0
+        else:
+            if raw == self._pending_tier:
+                self._pending_tier_count += 1
+            else:
+                self._pending_tier = raw
+                self._pending_tier_count = 1
+            needed = 2 if raw > self._link_tier else 3
+            if self._pending_tier_count >= needed:
+                self._link_tier = raw
+                self._pending_tier_count = 0
+                changed = True
+
+        if changed:
+            self._apply_link_tier()
+            label = "" if raw == 0 else ("Poor connection" if raw >= 2 else "Weak connection")
+            if self.on_link_quality:
+                try:
+                    self.on_link_quality(label)
+                except Exception:
+                    pass
+
+        now = time.monotonic()
+        out_count = 0
+        if self._screen_track is not None:
+            out_count = int(getattr(self._screen_track, "sent", 0) or 0)
+        elif self._camera_track is not None:
+            out_count = int(getattr(self._camera_track, "sent", 0) or 0)
+        out_fps = -1.0
+        if self._last_out_frames >= 0 and now > self._last_out_at:
+            out_fps = (out_count - self._last_out_frames) / (now - self._last_out_at)
+        self._last_out_frames = out_count
+        self._last_out_at = now
+        in_count = int(self._video_sinks[0].count) if self._video_sinks else 0
+        in_fps = -1.0
+        if self._last_vid_frames >= 0 and now > self._last_vid_at:
+            in_fps = (in_count - self._last_vid_frames) / (now - self._last_vid_at)
+        self._last_vid_frames = in_count
+        self._last_vid_at = now
+
+        log(f"link stats: rtt={int(rtt * 1000) if rtt >= 0 else '?'}ms "
+            f"loss={int(loss * 100) if loss >= 0 else '?'}% tier={self._link_tier} "
+            f"out={out_fps:.1f}fps in={in_fps:.1f}fps")
+
+    def _apply_link_tier(self):
+        track = self._screen_track
+        if track is None:
+            return
+        order = ["480p", "720p", "900p", "1080p"]
+        base_q = self._share_quality_base if self._share_quality_base in order else "720p"
+        idx = order.index(base_q)
+        if self._link_tier >= 2:
+            idx = min(idx, 0)
+            fps = min(self._share_fps_base, 15)
+        elif self._link_tier == 1:
+            idx = min(idx, 1)
+            fps = min(self._share_fps_base, 20)
+        else:
+            fps = self._share_fps_base
+        track.set_quality(order[idx])
+        track.set_fps(fps)
+        self._force_keyframe(self._camera_sender, 0.15)
 
     # ------------------------------------------------------------------
     # Live controls used by the in-window call bar
@@ -2053,8 +2207,11 @@ class CallManager:
         """Send a screen or a window on the stream kept for sharing."""
         if self.pc is None or self._camera_sender is None:
             return False
+        self._share_quality_base = quality if quality in ScreenTrack.HEIGHTS else "720p"
+        self._share_fps_base = max(5, min(60, int(fps)))
         try:
-            track = ScreenTrack(source_id, quality=quality, fps=fps)
+            track = ScreenTrack(source_id, quality=self._share_quality_base,
+                                fps=self._share_fps_base)
         except Exception as e:
             log(f"screen share could not start: {type(e).__name__}: {e}")
             return False
@@ -2085,6 +2242,7 @@ class CallManager:
             except Exception:
                 pass
         self.video_mode = "screen"
+        self._apply_link_tier()
         self._force_keyframe(target, 0.25)
         self.set_share_audio(with_audio)
         log(f"sharing at {quality} / {fps} fps")
@@ -2106,13 +2264,16 @@ class CallManager:
         return True
 
     def set_screen_quality(self, quality: str):
+        if quality in ScreenTrack.HEIGHTS:
+            self._share_quality_base = quality
         if self._screen_track is not None:
-            self._screen_track.set_quality(quality)
+            self._apply_link_tier()
             self._force_keyframe(self._camera_sender, 0.2)
 
     def set_screen_fps(self, fps: int):
+        self._share_fps_base = max(5, min(60, int(fps)))
         if self._screen_track is not None:
-            self._screen_track.set_fps(fps)
+            self._apply_link_tier()
 
     def set_share_audio(self, enabled: bool) -> bool:
         if self._system_audio is None:
@@ -2149,6 +2310,14 @@ class CallManager:
                 self._watchdog_task.cancel()
             if self._video_task and not self._video_task.done():
                 self._video_task.cancel()
+            if self._stats_task and not self._stats_task.done():
+                self._stats_task.cancel()
+            self._link_tier = 0
+            if self.on_link_quality:
+                try:
+                    self.on_link_quality("")
+                except Exception:
+                    pass
             for sink in self._audio_sinks:
                 sink.stop()
             self._audio_sinks.clear()
@@ -2192,6 +2361,7 @@ class CallManager:
                 pc, self.pc = self.pc, None
                 await pc.close()
             self.player = None
+            self._pending_ice.clear()
             if self.on_call_ended:
                 self.on_call_ended()
             self.peer_id = None

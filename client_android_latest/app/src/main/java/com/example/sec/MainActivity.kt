@@ -149,6 +149,7 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(state.connected) {
                     if (privacyAccepted && state.connected) MessagingService.start(applicationContext)
+                    state.onConnectionChanged(state.connected)
                 }
 
                 LaunchedEffect(state.route, state.peerId) {
@@ -484,8 +485,8 @@ private fun ResetPromptDialog(message: String, onYes: () -> Unit, onNo: () -> Un
             Text(message, style = MaterialTheme.typography.bodyMedium, color = InkSoft)
             Spacer(Modifier.height(8.dp))
             Text(
-                "Yes deletes this device's SEC data and the Google Drive backup. " +
-                    "You will sign up again with a new account.",
+                "Yes deletes this device's SEC data. Any Dropbox backup you made " +
+                    "is not touched. You will sign up again with a new account.",
                 style = MaterialTheme.typography.bodySmall,
                 color = InkDim,
             )

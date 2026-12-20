@@ -118,6 +118,16 @@ jobs:
             - Windows installer (SECSetup)
             - Windows portable zip
             - Android APK
+
+            Highlights:
+            - Dropbox encrypted backup, two-way history sync and login-screen restore (PC + Android)
+            - Sync on login/start, after every message, on "Sync & back up now" and on the timer
+            - Calls fixed both ways; sharper screen share with hardware H.264 and adaptive quality
+            - Weak Wi-Fi / bad connection badge on calls
+            - Android hardening: non-debuggable build, cleartext blocked, certificate pins, root check
+
+            Security audit: https://flashchat.store/security/
+            Full changelog: CHANGELOG.md
           files: |
             artifacts/sec-desktop/**/*.zip
             artifacts/sec-desktop/**/*.exe

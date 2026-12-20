@@ -92,6 +92,30 @@ class AppState(
     var backupProfile by mutableStateOf<BackupProfile.Profile?>(null)
         private set
 
+    var dropboxConnected by mutableStateOf(false)
+        private set
+
+    var dropboxEmail by mutableStateOf("")
+        private set
+
+    var dropboxBusy by mutableStateOf(false)
+        private set
+
+    var dropboxStatus by mutableStateOf("")
+        private set
+
+    var dropboxLoginBusy by mutableStateOf(false)
+        private set
+
+    var dropboxLoginStatus by mutableStateOf("")
+        private set
+
+    var deviceRooted by mutableStateOf(false)
+        private set
+
+    var deviceWarning by mutableStateOf("")
+        private set
+
     var pendingRecovery by mutableStateOf<String?>(null)
         private set
 
@@ -212,6 +236,7 @@ class AppState(
     }
 
     private var backupTicker: Job? = null
+    private var syncSoonJob: Job? = null
 
     private val syncDeviceId: String
         get() {
@@ -223,21 +248,25 @@ class AppState(
         }
 
     init {
-        backupProfile = null
+        backupProfile = BackupProfile.load(appContext)
+        dropboxConnected = DropboxBackup.isLinked(appContext)
+        dropboxEmail = DropboxBackup.email(appContext)
     }
 
     fun createBackupProfile(name: String) {
-        val clean = name.trim().ifBlank { "$userId Drive" }
+        val clean = name.trim().ifBlank { "$userId Dropbox" }
         val profile = BackupProfile.Profile(name = clean)
         BackupProfile.save(appContext, profile)
         backupProfile = profile
     }
 
     fun setBackupEnabled(enabled: Boolean) {
-        val profile = backupProfile ?: return
-        val updated = profile.copy(enabled = enabled)
+        val profile = backupProfile
+        val updated = (profile ?: BackupProfile.Profile(name = "${userId.ifBlank { "My" }} Dropbox"))
+            .copy(enabled = enabled)
         BackupProfile.save(appContext, updated)
         backupProfile = updated
+        restartBackupTicker()
     }
 
     fun setBackupInterval(minutes: Int) {
@@ -245,20 +274,234 @@ class AppState(
         val updated = profile.copy(intervalMinutes = minutes)
         BackupProfile.save(appContext, updated)
         backupProfile = updated
+        restartBackupTicker()
     }
 
     fun deleteBackupProfile() {
+        backupTicker?.cancel()
+        backupTicker = null
         BackupProfile.clear(appContext)
         backupProfile = null
         notify("Backup profile removed")
     }
 
-    fun syncNow(driveSignedIn: Boolean) {
-        // Cloud sync is not part of this release.
+    fun onConnectionChanged(isConnected: Boolean) {
+        if (!isConnected) {
+            backupTicker?.cancel()
+            backupTicker = null
+            syncSoonJob?.cancel()
+            syncSoonJob = null
+        } else if (dropboxConnected) {
+            restartBackupTicker()
+            requestSyncSoon()
+        }
     }
 
-    fun backupNow(driveSignedIn: Boolean) {
-        // Cloud backup is not part of this release.
+    private fun cloudSafe(value: String): String =
+        value.filter { it.isLetterOrDigit() || it == '-' || it == '_' || it == '.' }.ifBlank { "user" }
+
+    private fun ensureBackupProfile(enabled: Boolean = true) {
+        val current = backupProfile
+        val profile = if (current == null) {
+            BackupProfile.Profile(name = "${userId.ifBlank { "My" }} Dropbox", enabled = enabled)
+        } else current.copy(enabled = enabled)
+        BackupProfile.save(appContext, profile)
+        backupProfile = profile
+    }
+
+    private fun restartBackupTicker() {
+        backupTicker?.cancel()
+        backupTicker = null
+        val profile = backupProfile ?: return
+        if (!profile.enabled || !dropboxConnected || anonymous || !connected) return
+        val intervalMs = max(1, profile.intervalMinutes) * 60_000L
+        backupTicker = scope.launch {
+            while (true) {
+                delay(intervalMs)
+                if (!dropboxConnected || anonymous || !connected) break
+                if (backupProfile?.enabled != true) break
+                syncNow(silent = true)
+            }
+        }
+    }
+
+    private fun requestSyncSoon(delayMs: Long = 2500) {
+        if (!connected || anonymous || !dropboxConnected) return
+        if (backupProfile?.enabled != true) return
+        if (syncSoonJob?.isActive == true) return
+        syncSoonJob = scope.launch {
+            delay(delayMs)
+            if (!connected || anonymous || !dropboxConnected) return@launch
+            if (backupProfile?.enabled != true) return@launch
+            runCloudBackup(silent = true)
+        }
+    }
+
+    fun dropboxConnect() {
+        if (dropboxBusy) return
+        dropboxBusy = true
+        dropboxStatus = "Opening Dropbox sign-in in your browser..."
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { DropboxBackup.connect(appContext) }
+            }
+            dropboxBusy = false
+            result.onSuccess { mail ->
+                dropboxConnected = true
+                dropboxEmail = mail
+                dropboxStatus = if (mail.isNotBlank()) "Connected as $mail" else "Connected"
+                ensureBackupProfile(enabled = true)
+                restartBackupTicker()
+                requestSyncSoon()
+                notify("Dropbox connected")
+            }.onFailure { err ->
+                dropboxStatus = "Could not connect: ${err.message ?: "error"}"
+                notify("Could not connect Dropbox")
+            }
+        }
+    }
+
+    fun dropboxDisconnect() {
+        DropboxBackup.disconnect(appContext)
+        dropboxConnected = false
+        dropboxEmail = ""
+        dropboxStatus = "Disconnected"
+        backupTicker?.cancel()
+        backupTicker = null
+        backupProfile?.let { p ->
+            val updated = p.copy(enabled = false)
+            BackupProfile.save(appContext, updated)
+            backupProfile = updated
+        }
+        notify("Dropbox disconnected")
+    }
+
+    fun restoreFromDropboxAtLogin(
+        username: String,
+        password: String,
+        onRestored: (String) -> Unit,
+    ) {
+        val clean = username.trim()
+        if (clean.isBlank()) {
+            dropboxLoginStatus = "Enter your username first."
+            return
+        }
+        if (password.isBlank()) {
+            dropboxLoginStatus = "Enter the password this account had."
+            return
+        }
+        if (dropboxLoginBusy) return
+        dropboxLoginBusy = true
+        dropboxLoginStatus = "Connecting to Dropbox..."
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    Engine.configure(filesDir)
+                    val mail = DropboxBackup.connect(appContext, reuseExisting = true)
+                    val safe = cloudSafe(clean)
+                    val json = DropboxBackup.downloadNamed(appContext, "sec-account-$safe.json")
+                        ?: throw RuntimeException("No Dropbox backup found for $clean")
+                    val restored = Engine.importBackupFile(json, password)
+                        ?: throw RuntimeException("Wrong password for that backup, or the file is damaged")
+                    Triple(restored, safe, mail)
+                }
+            }
+            dropboxLoginBusy = false
+            result.onSuccess { (restored, _, mail) ->
+                dropboxConnected = true
+                dropboxEmail = mail
+                dropboxStatus = if (mail.isNotBlank()) "Connected as $mail" else "Connected"
+                ensureBackupProfile(enabled = true)
+                dropboxLoginStatus = ""
+                markRestored(restored)
+                onRestored(restored)
+            }.onFailure { err ->
+                dropboxLoginStatus = "Restore failed: ${err.message ?: "error"}"
+            }
+        }
+    }
+
+    fun clearLoginRestoreStatus() {
+        dropboxLoginStatus = ""
+    }
+
+    fun syncNow(silent: Boolean = false) {
+        runCloudBackup(silent = silent)
+    }
+
+    fun backupNow() {
+        runCloudBackup(silent = false)
+    }
+
+    private fun runCloudBackup(silent: Boolean) {
+        if (anonymous) {
+            if (!silent) notify("Anonymous mode has nothing to back up")
+            return
+        }
+        if (!dropboxConnected) {
+            if (!silent) notify("Connect Dropbox first")
+            return
+        }
+        if (dropboxBusy) return
+        dropboxBusy = true
+        if (!silent) dropboxStatus = "Syncing with Dropbox..."
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val safe = cloudSafe(userId)
+                    val prefix = "sec-history-$safe-"
+                    val ownName = prefix + syncDeviceId + ".json"
+                    val others = DropboxBackup.downloadAll(appContext, prefix).filter { it.first != ownName }
+                    var mergedDevices = 0
+                    var unreadable = 0
+                    for ((_, blob) in others) {
+                        val r = Engine.mergeHistory(blob)
+                        if (r.isSuccess) mergedDevices++ else unreadable++
+                    }
+                    var newMessages = 0
+                    if (others.isNotEmpty()) {
+                        val mergedJson = Engine.loadHistory()
+                        if (!mergedJson.isNullOrBlank()) {
+                            val before = chats.values.sumOf { it.size }
+                            withContext(Dispatchers.Main) { hydrateHistory(mergedJson) }
+                            newMessages = max(0, chats.values.sumOf { it.size } - before)
+                        }
+                    }
+                    val historyJson = withContext(Dispatchers.Main) { chatsJson() }
+                    Engine.saveHistory(historyJson)
+                    val blob = Engine.historyBlob()
+                    if (!blob.isNullOrBlank()) DropboxBackup.upload(appContext, ownName, blob)
+                    val account = Engine.exportData()
+                        ?: throw RuntimeException("could not build the account backup")
+                    DropboxBackup.upload(appContext, "sec-account-$safe.json", account)
+                    Triple(mergedDevices, unreadable, newMessages)
+                }
+            }
+            dropboxBusy = false
+            result.onSuccess { (devices, unreadable, newMessages) ->
+                val now = System.currentTimeMillis()
+                backupProfile?.let { p ->
+                    val updated = p.copy(lastBackup = now)
+                    BackupProfile.save(appContext, updated)
+                    backupProfile = updated
+                }
+                val clock = android.text.format.DateFormat.format("HH:mm", now)
+                val syncPart = when {
+                    devices > 0 && newMessages > 0 ->
+                        "Pulled $newMessages new message${if (newMessages == 1) "" else "s"} from $devices device${if (devices == 1) "" else "s"}"
+                    devices > 0 ->
+                        "Up to date with $devices other device${if (devices == 1) "" else "s"}"
+                    unreadable > 0 ->
+                        "Couldn't read history from $unreadable device${if (unreadable == 1) "" else "s"}"
+                    else -> "Up to date"
+                }
+                dropboxStatus = "$syncPart · backed up at $clock"
+                if (!silent) notify("Synced and backed up to Dropbox")
+            }.onFailure { err ->
+                dropboxStatus = "Sync failed: ${err.message ?: "error"}"
+                if (!silent) notify("Dropbox sync failed")
+            }
+        }
     }
 
     data class Banner(val text: String, val kind: String, val sticky: Boolean)
@@ -342,7 +585,8 @@ class AppState(
 
         fun ingest(peer: String, item: JSONObject) {
             val text = item.optString("text")
-            val ts = item.optLong("ts")
+            val rawTs = item.optLong("ts")
+            val ts = if (rawTs in 1 until 100_000_000_000L) rawTs * 1000L else rawTs
             val id = item.optString("id").ifBlank { "${ts}_$peer" }
             if (!known.add(id)) return
             val message = Message(
@@ -436,6 +680,10 @@ class AppState(
             version = ready
             relay = withContext(Dispatchers.IO) { Engine.relayUrl() }
             avatarIds = withContext(Dispatchers.IO) { Engine.avatars() }
+            val integrity = withContext(Dispatchers.IO) { Integrity.check(appContext) }
+            deviceRooted = integrity.first
+            deviceWarning = integrity.second
+            if (deviceRooted) notify("Warning: this phone appears to be rooted")
 
             if (saved.isBlank()) return@launch
 
@@ -859,6 +1107,7 @@ class AppState(
             online = if (mine) existing?.online ?: false else true,
         )
         scheduleHistorySave()
+        if (!system) requestSyncSoon()
     }
 
     fun notify(message: String) {

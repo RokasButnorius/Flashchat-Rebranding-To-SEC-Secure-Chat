@@ -3,6 +3,66 @@
 All notable changes to SEC are recorded here. Versions use the app's own naming
 (`MUO26 V1.0` = Major Update Of 2026, build 1.0).
 
+## MUO26 V1.1 - 2026-12-20
+
+Major update of 2026: Dropbox backup and two-way sync between devices, call
+and screen-share fixes, and Android security hardening.
+
+### Backup and sync
+- Google Drive backup replaced with Dropbox (App Folder, PKCE public client,
+  no app secret; refresh token wrapped with the OS keystore). Dropbox only
+  ever stores ciphertext and the app can only see its own app folder.
+- Encrypted account bundle (`sec-account-<user>.json`) plus per-device
+  history files (`sec-history-<user>-<device>.json`) merged by message id.
+- Two-way sync on PC and Android: on login/start, after every sent or
+  received message (debounced ~2.5 s), on "Sync & back up now", and on the
+  interval timer. A device that was offline pulls and merges the other
+  device's history as soon as it is back and syncs.
+- Restore from Dropbox on the login screen (new-device recovery) on PC and
+  Android; the in-account restore button was removed.
+- Fixed the desktop history key mismatch: manual sign-in now uses the shared
+  account history key and migrates older passphrase-keyed history files.
+- Fixed the PC/Android timestamp-unit mismatch when merging history
+  (seconds vs milliseconds).
+- Account bundles no longer include per-device files (device id,
+  stay-signed-in blobs, cloud tokens) and stale remember blobs are cleared on
+  restore.
+- File export / import kept on both platforms.
+
+### Calls
+- Fixed calls to the PC: ICE candidates that arrived while the PC was ringing
+  were dropped; they are now queued and added when the call is answered.
+- Fixed phone ICE signaling (`rtc_ice_candidate`) so the relay forwards it,
+  and fixed desktop candidate parsing on aiortc 1.15.
+- Remote hang-up / decline (`rtc_end`) is handled on desktop.
+- Voice calls are audio-only; Android camera capture raised to 720p / 30 fps.
+
+### Screen sharing and connection quality
+- Android captures at the phone's real aspect ratio (capped at 1920 on the
+  long side) instead of squeezing a portrait screen into landscape 720p;
+  hardware H.264 baseline is preferred for encoding, with higher bitrate
+  targets on both clients.
+- Adaptive quality on both clients: WebRTC stats polled every 2 s; on weak
+  or bad connections bitrate, fps and resolution step down and recover
+  automatically.
+- "Weak Wi-Fi" / "Bad Wi-Fi" badge on the Android call screen and
+  "Weak connection" / "Poor connection" badge on the PC call overlay.
+
+### Security hardening (Android)
+- Build is non-debuggable (including CI) and no longer permits cleartext
+  traffic; added a network security config with SPKI pins for flashchat.store.
+- Removed the debug manifest overlay, set BootReceiver exported=false, added a
+  RootBeer startup integrity check with a warning in Settings.
+- Removed leftover Google Drive / Google OAuth UI and strings; removed test
+  fixtures from the desktop bundle and moved call logs to the user data folder.
+- Self-run security audit reports: https://flashchat.store/security/
+
+### Versions
+- Desktop: MUO26 V1.1, installer `SECSetup-1.1.exe`, portable
+  `SEC-MUO26-V1.1-win64.zip`.
+- Android: versionName `V1.1 (Major Update Of 2026) Code (MUO26-V1.1)`,
+  versionCode 3, `SEC-MUO26-V1.1.apk`.
+
 ## MUO26 V1.0.1 - 2026-12-20
 
 ### Relay (server)

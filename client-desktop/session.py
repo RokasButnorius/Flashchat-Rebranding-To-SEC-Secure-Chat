@@ -30,30 +30,10 @@ from crypto.session_persist import SessionStore
 from history import MessageStore
 from avatars import AvatarStore
 
-# ---------------------------------------------------------------------
-# TEST COPY (C:\privacymsngertesting) ONLY -- do not copy back.
-# The real app keeps its vault, device id and ratchet sessions in
-# %USERPROFILE%\.privacy-messenger. This copy keeps them in its own
-# test-data folder, so running/testing it can never read, overwrite or
-# wipe the real app's data.
-# ---------------------------------------------------------------------
 # One profile for both the packaged app and `python main.py`, so testing
 # from source can never look like "my contacts vanished".
 DATA_DIR = Path.home() / ".privacy-messenger"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-try:
-    import shutil as _shutil
-
-    _legacy = Path(__file__).resolve().parent / "test-data"
-    if _legacy.exists() and not any(DATA_DIR.glob("*_vault.json")):
-        for _item in _legacy.iterdir():
-            if not _item.is_file() or _item.name == "app.log":
-                continue
-            if _item.name.startswith(("alice_", "bob_")):
-                continue  # test fixtures, not real accounts
-            _shutil.copy2(_item, DATA_DIR / _item.name)
-except Exception as _exc:
-    print(f"[session] could not adopt the old test-data profile: {_exc}")
 RELAY_URL = "wss://relay.flashchat.store"  # swap to "ws://localhost:8765" for local testing
 
 
@@ -100,11 +80,21 @@ def restore_bundle(payload_json: str, password: str) -> str:
             continue
         if not name.startswith(safe + "_") or "/" in name or "\\" in name:
             continue
+        if (name.endswith("_backup.json") or name.endswith("_remember.bin")
+                or name.endswith("_device_id.txt")
+                or "dropbox_token" in name or "google_token" in name
+                or "_google" in name):
+            continue
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         (DATA_DIR / name).write_bytes(base64.b64decode(encoded))
         written += 1
     if not written:
         raise VaultError("the backup contained no usable files")
+    for suffix in ("vault_remember.bin", "sessions_remember.bin"):
+        try:
+            (DATA_DIR / f"{safe}_{suffix}").unlink(missing_ok=True)
+        except OSError:
+            pass
     return user_id
 
 
@@ -326,7 +316,7 @@ class GuiSession:
     def unlock_existing_identity(self, passphrase: str, remember_me: bool = False):
         self.private_keys = self.vault.unlock(passphrase)
         self.session_store.unlock(passphrase)
-        self.message_store.unlock(passphrase)
+        self._unlock_history(passphrase)
         self._unlock_avatar_store()
         if remember_me:
             self.vault.save_remember_me(passphrase, vault.current_platform())
@@ -516,6 +506,11 @@ class GuiSession:
         async def _(msg):
             if self.on_rtc_signal:
                 self.on_rtc_signal("ice", msg["from_user"], msg["payload"])
+
+        @self.relay.on("rtc_end")
+        async def _(msg):
+            if self.on_rtc_signal:
+                self.on_rtc_signal("end", msg["from_user"], msg.get("payload", "{}"))
 
         @self.relay.on("recovery_set")
         async def _(msg):

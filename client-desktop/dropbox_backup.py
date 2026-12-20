@@ -1,32 +1,28 @@
 """
-client-desktop/drive_backup.py
+client-desktop/dropbox_backup.py
 
-Optional Google Drive backup for the encrypted message export.
+Optional Dropbox backup for the encrypted message export.
 
-Talks to Google directly over HTTPS with `requests` instead of pulling in
-google-auth / google-api-python-client.  That keeps the PyInstaller bundle
-~40 MB smaller and avoids shipping a second OAuth implementation.
+Talks to Dropbox directly over HTTPS with `requests` (no SDK).  Auth is the
+OAuth 2.0 authorization-code flow with PKCE, the browser for consent and a
+small loopback listener for the redirect:
 
-Auth is the OAuth 2.0 "installed app" flow:
-  * PKCE (S256) so the loopback redirect can't be replayed,
-  * a throwaway http://127.0.0.1:<port> listener for exactly one redirect,
-  * the browser is the only UI -- no embedded webview to maintain.
-
-Scope is `drive`, so the Android and desktop clients can share one folder
-itself.  It cannot read the rest of the user's Drive, and it cannot see
-files from other apps.
-
-What gets uploaded is the *encrypted* blob from history.py.  The key is
-derived from the user's login passphrase and never leaves the machine, so
-Google stores ciphertext it cannot read.
+  * public client - no client secret is shipped, PKCE protects the exchange,
+  * redirect URI http://localhost:53682/dbx (registered on the Dropbox app),
+  * the token is scoped to the app's own folder (Apps/SEC Secure Chat).
 
 Refresh tokens are wrapped with the OS keystore (DPAPI on Windows) via
 crypto.vault, so a copied file can't be replayed on another machine.
 
+What gets uploaded is the *encrypted* blob from history.py.  The key is
+derived from the user's login passphrase and never leaves the machine, so
+Dropbox stores ciphertext it cannot read.
+
 Backups are one file per device:
-    flashchat-messages-<user>-<device>.json
-Two PCs therefore never overwrite each other; every startup imports all of
-them and merges by message id.
+    sec-account-<user>.json       encrypted account bundle
+    sec-history-<user>-<dev>.json encrypted message history per device
+Two PCs therefore never overwrite each other's history; every sync imports
+all of them and merges by message id.
 """
 
 import asyncio
@@ -52,133 +48,85 @@ from crypto.vault import (
     unwrap_vault_key_with_platform_keystore,
 )
 
-AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-TOKEN_URL = "https://oauth2.googleapis.com/token"
-DRIVE_API = "https://www.googleapis.com/drive/v3"
-DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
-SCOPE = "openid email https://www.googleapis.com/auth/drive"
-FOLDER_NAME = "SEC"
+AUTH_URL = "https://www.dropbox.com/oauth2/authorize"
+TOKEN_URL = "https://api.dropboxapi.com/oauth2/token"
+DROPBOX_API = "https://api.dropboxapi.com/2"
+DROPBOX_CONTENT = "https://content.dropboxapi.com/2"
+
+REDIRECT_PORT = 53682
+REDIRECT_PATH = "/dbx"
+REDIRECT_URI = f"http://localhost:{REDIRECT_PORT}{REDIRECT_PATH}"
+
+# Public app key for the "SEC Secure Chat" Dropbox app (scoped to its own
+# app folder).  Not a secret: every user signs into their own Dropbox.
+BUILTIN_APP_KEY = "0kayd3bu803jp13"
+APP_KEY_FILE = "dropbox_app.txt"
 
 FILE_PREFIX = "sec-account"
 
-
-# ----------------------------------------------------------------------
-# One-click sign-in: the app's own OAuth client
-# ----------------------------------------------------------------------
-# Create this ONCE for the whole app (not per user).  It is just a name badge
-# that identifies FlashChat to Google -- it gives nobody access to anyone's
-# Drive.  Each user still signs into their own account and approves it
-# individually, and the token never leaves their PC.
-#
-# Where the value can come from, in priority order:
-#   1. FLASHCHAT_GOOGLE_CLIENT_ID / ..._SECRET environment variables
-#   2. google_client.txt next to this file (or in the working directory):
-#          client_id = 1234-abcd.apps.googleusercontent.com
-#          client_secret = GOCSPX-xxxx
-#   3. the two constants below (baked in at build time)
-#
-# That means you can paste the values into google_client.txt and restart --
-# no rebuild, and no editing code.  Leave all three empty and the app falls
-# back to the manual "Advanced" fields.
-#
-# Google documents the client secret for Desktop/installed apps as *not*
-# confidential -- rclone, gcloud and every other desktop OAuth app ship one
-# in their public source.  It identifies the app; it does not authorise
-# anyone's data.  See the notes in README before publishing.
-BUILTIN_CLIENT_ID = ""
-BUILTIN_CLIENT_SECRET = ""
-
-CLIENT_FILE_NAME = "google_client.txt"
-
-_app_credentials_cache: tuple[str, str] | None = None
+_app_key_cache: str | None = None
 
 
-def _read_client_file() -> tuple[str, str]:
-    """Parse a tiny key=value file.  Deliberately forgiving: users will
-    paste things with quotes, extra spaces, or the whole JSON blob."""
-    candidates = [Path(__file__).resolve().parent / CLIENT_FILE_NAME]
+def _read_app_key_file() -> str:
+    candidates = [Path(__file__).resolve().parent / APP_KEY_FILE]
     try:
-        candidates.append(Path.cwd() / CLIENT_FILE_NAME)
+        candidates.append(Path.cwd() / APP_KEY_FILE)
     except Exception:
         pass
-
     for path in candidates:
         try:
             if not path.is_file():
                 continue
-            raw = path.read_text(encoding="utf-8", errors="ignore")
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "=" in line:
+                    key, _, value = line.partition("=")
+                    if key.strip().lower().replace("_", "") in ("appkey", "clientid", "key"):
+                        value = value.strip().strip('"').strip("'")
+                        if value:
+                            return value
+                else:
+                    return line.strip('"').strip("'")
         except Exception:
             continue
-
-        text = raw.strip()
-        # Tolerate someone pasting Google's downloaded JSON instead.
-        if text.startswith("{"):
-            try:
-                data = json.loads(text)
-                block = data.get("installed") or data.get("web") or data
-                cid = block.get("client_id", "")
-                secret = block.get("client_secret", "")
-                if cid and secret:
-                    return cid.strip(), secret.strip()
-            except Exception:
-                pass
-
-        cid = secret = ""
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip().lower().replace("_", "").replace("-", "")
-            value = value.strip().strip('"').strip("'")
-            if key in ("clientid", "id"):
-                cid = value
-            elif key in ("clientsecret", "secret"):
-                secret = value
-        if cid and secret:
-            return cid, secret
-
-    return "", ""
+    return ""
 
 
-def app_credentials() -> tuple[str, str]:
-    """The OAuth client this build should use, from env / file / constants."""
-    global _app_credentials_cache
-    if _app_credentials_cache is not None:
-        return _app_credentials_cache
-
-    cid = os.environ.get("FLASHCHAT_GOOGLE_CLIENT_ID", "").strip()
-    secret = os.environ.get("FLASHCHAT_GOOGLE_CLIENT_SECRET", "").strip()
-    if not (cid and secret):
-        cid, secret = _read_client_file()
-    if not (cid and secret):
-        cid, secret = BUILTIN_CLIENT_ID, BUILTIN_CLIENT_SECRET
-
-    _app_credentials_cache = (cid, secret)
-    return _app_credentials_cache
+def app_key() -> str:
+    """The Dropbox app key this build uses, from env / file / built-in."""
+    global _app_key_cache
+    if _app_key_cache is not None:
+        return _app_key_cache
+    key = os.environ.get("SEC_DROPBOX_APP_KEY", "").strip()
+    if not key:
+        key = _read_app_key_file()
+    if not key:
+        key = BUILTIN_APP_KEY
+    _app_key_cache = key
+    return key
 
 
-def reset_app_credentials_cache() -> None:
-    global _app_credentials_cache
-    _app_credentials_cache = None
+def reset_app_key_cache() -> None:
+    global _app_key_cache
+    _app_key_cache = None
 
 
-def builtin_client_ready() -> bool:
-    """True when one-click sign-in has a usable app identity."""
-    cid, secret = app_credentials()
-    return bool(cid and secret)
+def builtin_app_ready() -> bool:
+    return bool(app_key())
 
 
 class BackupError(Exception):
     pass
 
 
-# Kept for callers/tests written against the original name.
-GoogleDriveError = BackupError
+# Kept for callers/tests written against the earlier name.
+DropboxError = BackupError
 
 
 # ----------------------------------------------------------------------
-# Config (plaintext; contains no secrets beyond the app's own client id)
+# Config (plaintext; holds no tokens)
 # ----------------------------------------------------------------------
 
 @dataclass
@@ -186,9 +134,9 @@ class BackupConfig:
     name: str = "Default"
     google_email: str = ""
     enabled: bool = False
-    # "drive" (the user's own Google Drive) or "folder" (any folder already
-    # synced by another app: Google Drive for Desktop, OneDrive, Dropbox, NAS)
-    provider: str = "drive"
+    # "dropbox" (the user's own Dropbox app folder) or "folder" (any folder
+    # already synced by another app: OneDrive, Dropbox for Desktop, NAS)
+    provider: str = "dropbox"
     folder_path: str = ""
     interval_minutes: int = 60
     folder_name: str = "FlashChat Backups"
@@ -202,6 +150,8 @@ class BackupConfig:
         if not isinstance(raw, dict):
             return cls()
         known = {f: raw[f] for f in cls.__dataclass_fields__ if f in raw}
+        if known.get("provider") == "drive":
+            known["provider"] = "dropbox"
         try:
             return cls(**known)
         except Exception:
@@ -229,11 +179,10 @@ class BackupConfig:
 class ProfileSet:
     """The named backup profiles for one account.
 
-    A profile is a complete backup configuration: who is signed in to Google,
-    where the copy goes, how often, and whether it is on.  Several profiles
-    let one install push to different Google accounts, and several accounts
-    can share one Drive because each account's file is named after it
-    (``sec-account-<user>.json``).
+    A profile is a complete backup configuration: which Dropbox account (or
+    folder), where the copy goes, how often, and whether it is on.  Several
+    accounts can share one Dropbox app folder because each account's files
+    are named after it (``sec-account-<user>.json``).
     """
 
     def __init__(self, path: Path):
@@ -254,7 +203,6 @@ class ProfileSet:
                 self.profiles.append(BackupConfig.from_dict(item))
             self.active = str(raw.get("active") or "")
         elif isinstance(raw, dict) and raw:
-            # A config written before profiles existed: keep it working.
             legacy = BackupConfig.from_dict(raw)
             legacy.name = legacy.name or "Default"
             self.profiles = [legacy]
@@ -296,9 +244,6 @@ class ProfileSet:
         profile = BackupConfig()
         if template is not None:
             profile.provider = template.provider
-            profile.folder_name = template.folder_name
-            profile.client_id = template.client_id
-            profile.client_secret = template.client_secret
             profile.interval_minutes = template.interval_minutes
         profile.name = self.unique_name(name)
         self.profiles.append(profile)
@@ -389,7 +334,7 @@ class TokenStore:
                 blob = unwrap_vault_key_with_platform_keystore(blob, platform)
             return json.loads(blob.decode("utf-8"))
         except Exception as e:
-            print(f"[backup] could not read Google token: {e}")
+            print(f"[backup] could not read Dropbox token: {e}")
             return None
 
     def save(self, token: dict) -> None:
@@ -427,32 +372,27 @@ def _pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-def _email_from_id_token(id_token: str | None) -> str | None:
-    """The id_token comes straight from Google's TLS endpoint, so decoding it
-    without re-verifying a signature is fine for showing 'linked as <email>'."""
-    if not id_token:
-        return None
-    try:
-        payload = id_token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        claims = json.loads(base64.urlsafe_b64decode(payload))
-        return claims.get("email")
-    except Exception:
-        return None
-
-
 class _CallbackHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        query = parse_qs(urlparse(self.path).query)
+        parsed = urlparse(self.path)
+        if parsed.path != REDIRECT_PATH:
+            self.send_response(404)
+            self.end_headers()
+            return
+        query = parse_qs(parsed.query)
         self.server.oauth_result = query
+        ok = "code" in query and "error" not in query
+        title = "SEC - Dropbox connected" if ok else "SEC - Dropbox sign-in failed"
+        text = ("You can close this tab and return to SEC." if ok
+                else "Return to SEC and try again.")
         body = (
-            b"<html><head><title>FlashChat</title></head>"
-            b"<body style='font-family:sans-serif;background:#0f1723;color:#e6eefc;"
-            b"text-align:center;padding-top:80px'>"
-            b"<h2>Google Drive linked</h2>"
-            b"<p>You can close this tab and return to the app.</p>"
-            b"</body></html>"
-        )
+            "<html><head><meta name='viewport' content='width=device-width'>"
+            f"<title>{title}</title></head>"
+            "<body style='font-family:sans-serif;background:#0f1723;color:#e6eefc;"
+            "text-align:center;padding-top:80px'>"
+            f"<h2>{title}</h2><p>{text}</p>"
+            "</body></html>"
+        ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -461,20 +401,17 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         self.server.oauth_done.set()
 
     def log_message(self, *args):
-        pass  # keep the console clean
+        pass
 
 
 # ----------------------------------------------------------------------
-# Drive client
+# Dropbox client (app folder)
 # ----------------------------------------------------------------------
 
-class GoogleDriveClient:
-    def __init__(self, client_id: str, client_secret: str, token_store: TokenStore,
-                 folder_name: str):
-        self.client_id = client_id
-        self.client_secret = client_secret
+class DropboxClient:
+    def __init__(self, app_key_value: str, token_store: TokenStore):
+        self.app_key = app_key_value
         self.token_store = token_store
-        self.folder_name = folder_name
         self._access_token: str | None = None
         self._expires_at: float = 0.0
         self.session = requests.Session()
@@ -482,99 +419,100 @@ class GoogleDriveClient:
     # ---------- auth ----------
 
     def link(self, timeout: float = 180.0) -> dict:
-        """Open the browser, wait for the redirect, exchange the code.
-        Blocking -- call it from a worker thread."""
-        if not self.client_id or not self.client_secret:
+        if not self.app_key:
             raise BackupError(
-                "Google sign-in isn't configured in this build. Open "
-                "Settings > Advanced and paste a Google OAuth client, "
-                "or use 'A folder on this PC' instead."
+                "Dropbox backup isn't configured in this build. "
+                "Use 'A folder on this PC' instead."
             )
-
         verifier, challenge = _pkce_pair()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", REDIRECT_PORT), _CallbackHandler)
+        except OSError as e:
+            raise BackupError(f"port {REDIRECT_PORT} is busy ({e}); close the other window and retry") from e
         server.oauth_done = threading.Event()
         server.oauth_result = {}
-        port = server.server_address[1]
-        redirect_uri = f"http://127.0.0.1:{port}"
-
         params = {
-            "client_id": self.client_id,
-            "redirect_uri": redirect_uri,
+            "client_id": self.app_key,
             "response_type": "code",
-            "scope": SCOPE,
+            "token_access_type": "offline",
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-            "access_type": "offline",
-            "prompt": "consent",   # force a refresh_token even on re-link
+            "redirect_uri": REDIRECT_URI,
+            "state": base64.urlsafe_b64encode(os.urandom(12)).decode().rstrip("="),
         }
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             webbrowser.open(f"{AUTH_URL}?{urlencode(params)}")
             if not server.oauth_done.wait(timeout):
-                raise BackupError("timed out waiting for the Google sign-in tab")
+                raise BackupError("timed out waiting for the Dropbox sign-in tab")
         finally:
             server.shutdown()
             server.server_close()
 
         result = server.oauth_result or {}
         if "error" in result:
-            raise BackupError(f"Google returned: {result['error'][0]}")
+            raise BackupError(f"Dropbox returned: {result['error'][0]}")
         code = (result.get("code") or [""])[0]
         if not code:
-            raise BackupError("Google did not return an authorization code")
+            raise BackupError("Dropbox did not return an authorization code")
 
         data = self._token_request({
-            "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+            "redirect_uri": REDIRECT_URI,
             "code_verifier": verifier,
+            "client_id": self.app_key,
         })
         self._apply_token_response(data)
-
+        if not data.get("refresh_token"):
+            raise BackupError(
+                "Dropbox did not issue a refresh token. Remove the app at "
+                "dropbox.com/account/connected_apps and connect again."
+            )
         token = {
             "refresh_token": data.get("refresh_token", ""),
             "access_token": data.get("access_token", ""),
             "expires_at": self._expires_at,
-            "email": _email_from_id_token(data.get("id_token")),
-            "scopes": data.get("scope", ""),
+            "account_id": data.get("account_id", ""),
+            "email": "",
+            "scope": data.get("scope", ""),
         }
-        if not token["refresh_token"]:
-            raise BackupError(
-                "Google did not issue a refresh token. Remove the app's access "
-                "at myaccount.google.com/permissions and link again."
-            )
         self.token_store.save(token)
+        try:
+            acct = self._rpc("users/get_current_account", None)
+            token["email"] = acct.get("email", "") or ""
+            self.token_store.save(token)
+        except Exception as e:
+            print(f"[backup] could not read Dropbox account info: {e}")
         return token
 
     def _token_request(self, payload: dict) -> dict:
         body = dict(payload)
-        body["client_id"] = self.client_id
-        body["client_secret"] = self.client_secret
+        body["client_id"] = self.app_key
         try:
             r = self.session.post(TOKEN_URL, data=body, timeout=30)
         except requests.RequestException as e:
-            raise BackupError(f"could not reach Google: {e}") from e
+            raise BackupError(f"could not reach Dropbox: {e}") from e
         if r.status_code != 200:
             try:
                 detail = r.json().get("error_description") or r.json().get("error")
             except Exception:
                 detail = r.text[:200]
-            raise BackupError(f"Google rejected the sign-in: {detail}")
+            raise BackupError(f"Dropbox rejected the sign-in: {detail}")
         return r.json()
 
     def _apply_token_response(self, data: dict) -> None:
         self._access_token = data.get("access_token")
-        self._expires_at = time.time() + int(data.get("expires_in", 3600))
+        self._expires_at = time.time() + int(data.get("expires_in", 14400))
 
     def _ensure_access_token(self) -> str:
-        if self._access_token and time.time() < self._expires_at - 60:
+        if self._access_token and time.time() < self._expires_at - 120:
             return self._access_token
 
         token = self.token_store.load()
         if not token or not token.get("refresh_token"):
-            raise BackupError("not linked to Google Drive")
+            raise BackupError("not connected to Dropbox")
 
         data = self._token_request({
             "grant_type": "refresh_token",
@@ -585,8 +523,6 @@ class GoogleDriveClient:
         token["expires_at"] = self._expires_at
         if data.get("refresh_token"):
             token["refresh_token"] = data["refresh_token"]
-        if data.get("id_token") and not token.get("email"):
-            token["email"] = _email_from_id_token(data.get("id_token"))
         self.token_store.save(token)
         return self._access_token
 
@@ -605,159 +541,121 @@ class GoogleDriveClient:
         self._access_token = None
         self._expires_at = 0.0
 
-    # ---------- Drive ----------
+    # ---------- Dropbox API ----------
 
-    def _headers(self) -> dict:
-        return {"Authorization": f"Bearer {self._ensure_access_token()}"}
+    def _headers(self, extra: dict | None = None) -> dict:
+        headers = {"Authorization": f"Bearer {self._ensure_access_token()}"}
+        if extra:
+            headers.update(extra)
+        return headers
 
     def _request(self, method: str, url: str, **kwargs):
         kwargs.setdefault("timeout", (10, 120))
-        extra_headers = kwargs.pop("headers", None)
-        headers = self._headers()
-        if extra_headers:
-            headers.update(extra_headers)
+        headers = self._headers(kwargs.pop("headers", None))
         try:
             r = self.session.request(method, url, headers=headers, **kwargs)
         except requests.RequestException as e:
-            raise BackupError(f"network error talking to Google Drive: {e}") from e
-        if r.status_code in (401, 403):
+            raise BackupError(f"network error talking to Dropbox: {e}") from e
+        if r.status_code == 401:
             raise BackupError(
-                "Google Drive refused the request (access revoked or token expired). "
-                "Re-link the account in Settings."
+                "Dropbox refused the request (access revoked or token expired). "
+                "Reconnect Dropbox in Settings."
             )
-        if r.status_code >= 400:
-            raise BackupError(f"Google Drive error {r.status_code}: {r.text[:200]}")
         return r
 
-    def ensure_folder(self) -> str:
-        """Find or create the visible "SEC" folder.
+    def _rpc(self, endpoint: str, payload) -> dict:
+        r = self._request(
+            "POST", f"{DROPBOX_API}/{endpoint}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        if r.status_code >= 400:
+            raise BackupError(f"Dropbox error {r.status_code}: {r.text[:200]}")
+        return r.json() if r.content else {}
 
-        Not appDataFolder: Google deletes that when the app is uninstalled,
-        which is exactly when someone needs their backup."""
-        cached = getattr(self, "_folder", None)
-        if cached:
-            return cached
-        safe_name = FOLDER_NAME.replace("'", "\\'")
-        r = self._request("GET", f"{DRIVE_API}/files", params={
-            "q": (f"name = '{safe_name}' and "
-                  "mimeType = 'application/vnd.google-apps.folder' and trashed = false"),
-            "fields": "files(id)",
-            "spaces": "drive",
-            "pageSize": 5,
-        })
-        files = r.json().get("files", [])
-        if files:
-            self._folder = files[0]["id"]
-            return self._folder
-        created = self._request("POST", f"{DRIVE_API}/files", json={
-            "name": FOLDER_NAME,
-            "mimeType": "application/vnd.google-apps.folder",
-        })
-        self._folder = created.json()["id"]
-        return self._folder
+    def _content(self, endpoint: str, arg: dict, data: bytes | None = None):
+        headers = {"Dropbox-API-Arg": json.dumps(arg)}
+        if data is not None:
+            headers["Content-Type"] = "application/octet-stream"
+        return self._request(
+            "POST", f"{DROPBOX_CONTENT}/{endpoint}", headers=headers, data=data,
+        )
 
-    def _find_file(self, folder_id: str, name: str) -> str | None:
-        safe = name.replace("'", "\\'")
-        q = f"name = '{safe}' and trashed = false and '{folder_id}' in parents"
-        r = self._request("GET", f"{DRIVE_API}/files", params={
-            "q": q, "fields": "files(id,name,modifiedTime)",
-            "pageSize": 5,
-        })
-        files = r.json().get("files", [])
-        return files[0]["id"] if files else None
+    def _list_root(self) -> list[dict]:
+        result = self._rpc("files/list_folder", {"path": ""})
+        entries = list(result.get("entries") or [])
+        cursor = result.get("cursor")
+        while result.get("has_more") and cursor:
+            result = self._rpc("files/list_folder/continue", {"cursor": cursor})
+            entries.extend(result.get("entries") or [])
+            cursor = result.get("cursor")
+        return entries
+
+    @staticmethod
+    def _path(name: str) -> str:
+        return "/" + name.lstrip("/")
 
     def upload(self, name: str, content: str) -> str:
-        folder_id = self.ensure_folder()
-        existing = self._find_file(folder_id, name)
-        payload = content.encode("utf-8")
-
-        if existing:
-            # Media-only PATCH replaces the file contents in place, which
-            # keeps the same Drive file (and its link) across backups.
-            self._request(
-                "PATCH",
-                f"{DRIVE_UPLOAD}/{existing}",
-                params={"uploadType": "media", "fields": "id,name"},
-                data=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            return existing
-
-        # Create the metadata first, then stream the bytes: Drive rejects
-        # some multipart bodies with a bare 400 (the phone hit exactly that).
-        created = self._request("POST", f"{DRIVE_API}/files", json={
-            "name": name,
-            "parents": [folder_id],
-            "mimeType": "application/json",
-        })
-        file_id = created.json()["id"]
-        self._request(
-            "PATCH",
-            f"{DRIVE_UPLOAD}/{file_id}",
-            params={"uploadType": "media", "fields": "id,name"},
-            data=payload,
-            headers={"Content-Type": "application/octet-stream"},
+        path = self._path(name)
+        r = self._content(
+            "files/upload",
+            {"path": path, "mode": "overwrite", "autorename": False, "mute": True},
+            content.encode("utf-8"),
         )
-        return file_id
+        if r.status_code >= 400:
+            raise BackupError(f"Dropbox error {r.status_code}: {r.text[:200]}")
+        return path
 
     def delete_all(self, name_prefix: str) -> int:
-        r = self._request("GET", f"{DRIVE_API}/files", params={
-            "q": f"'{self.ensure_folder()}' in parents and trashed = false",
-            "fields": "files(id,name)",
-            "pageSize": 100,
-        })
         removed = 0
-        for f in r.json().get("files", []):
-            if not f.get("name", "").startswith(name_prefix):
+        for entry in self._list_root():
+            if entry.get(".tag") != "file":
+                continue
+            if not (entry.get("name") or "").startswith(name_prefix):
                 continue
             try:
-                self._request("DELETE", f"{DRIVE_API}/files/{f['id']}")
-                removed += 1
+                r = self._rpc("files/delete_v2", {"path": self._path(entry["name"])})
+                if r is not None:
+                    removed += 1
             except BackupError:
                 pass
         return removed
 
     def download_named(self, name: str) -> str:
-        r = self._request("GET", f"{DRIVE_API}/files", params={
-            "q": f"name='{name}' and trashed = false and '{self.ensure_folder()}' in parents",
-            "fields": "files(id,name)",
-            "pageSize": 5,
-        })
-        files = r.json().get("files") or []
-        if not files:
-            return ""
-        body = self._request("GET", f"{DRIVE_API}/files/{files[0]['id']}",
-                             params={"alt": "media"})
-        return body.content.decode("utf-8")
+        for entry in self._list_root():
+            if entry.get(".tag") == "file" and entry.get("name") == name:
+                r = self._content("files/download", {"path": self._path(name)})
+                if r.status_code == 409:
+                    return ""
+                if r.status_code >= 400:
+                    raise BackupError(f"Dropbox error {r.status_code}: {r.text[:200]}")
+                return r.content.decode("utf-8")
+        return ""
 
     def download_all(self, name_prefix: str) -> list[tuple[str, str]]:
-        r = self._request("GET", f"{DRIVE_API}/files", params={
-            "q": f"'{self.ensure_folder()}' in parents and trashed = false",
-            "fields": "files(id,name,modifiedTime)",
-            "pageSize": 100,
-        })
         out: list[tuple[str, str]] = []
-        for f in r.json().get("files", []):
-            if not f.get("name", "").startswith(name_prefix):
+        for entry in self._list_root():
+            if entry.get(".tag") != "file":
                 continue
-            body = self._request("GET", f"{DRIVE_API}/files/{f['id']}", params={"alt": "media"})
-            out.append((f["name"], body.content.decode("utf-8")))
+            name = entry.get("name") or ""
+            if not name.startswith(name_prefix):
+                continue
+            r = self._content("files/download", {"path": self._path(name)})
+            if r.status_code >= 400:
+                continue
+            out.append((name, r.content.decode("utf-8")))
         return out
 
-
-# ----------------------------------------------------------------------
-# Folder provider: no Google login at all
-# ----------------------------------------------------------------------
 
 class FolderProvider:
     """Back up into any ordinary folder the user picks.
 
-    This is the zero-setup path: if they already use Google Drive for
-    Desktop, OneDrive or Dropbox, they choose that synced folder and the
-    sync app does the uploading.  A USB stick or a NAS share works too.
+    This is the zero-setup path: if they already use OneDrive, Dropbox
+    for Desktop or iCloud, they choose that synced folder and the sync app
+    does the uploading.  A USB stick or a NAS share works too.
 
-    Same encrypted blob, same file naming as the Google path, so a folder
-    backup and a Drive backup are interchangeable.  From the app's point of
+    Same encrypted blob, same file naming as the Dropbox path, so a folder
+    backup and a Dropbox backup are interchangeable.  From the app's point of
     view it is just reading and writing a local file -- which also means the
     developer is not in the loop at all.
     """
@@ -765,7 +663,7 @@ class FolderProvider:
     def __init__(self, folder_path: str | Path | None):
         self.folder = Path(folder_path) if folder_path else None
 
-    # ---- interface shared with GoogleDriveClient ----
+    # ---- interface shared with DropboxClient ----
 
     @property
     def linked(self) -> bool:
@@ -872,6 +770,7 @@ class BackupManager(QObject):
         super().__init__(parent)
         self.store = store
         self.user_id = user_id
+        self.device_id = device_id
         safe_user = _safe(user_id)
         self.data_dir = Path(data_dir)
         self._base = f"{FILE_PREFIX}-{safe_user}"
@@ -888,25 +787,20 @@ class BackupManager(QObject):
         self._timer.timeout.connect(self._on_timer)
         self._busy = False
         self._last_error: str | None = None
+        self._unreadable_history: set[str] = set()
+        self._sync_request_task: asyncio.Task | None = None
 
     # ---------- profiles ----------
 
     def _token_path(self, name: str) -> Path:
-        return self.data_dir / f"{_safe(self.user_id)}_google_token__{_safe(name)}.json"
+        return self.data_dir / f"{_safe(self.user_id)}_dropbox_token__{_safe(name)}.json"
 
     def _token_store(self, name: str) -> TokenStore:
-        """One token file per profile, so two Google accounts can coexist.
+        """One token file per profile, so two Dropbox accounts can coexist.
 
-        The pre-profile file (``<user>_google_token.json``) is adopted by the
+        The pre-profile file (``<user>_dropbox_token.json``) is adopted by the
         first profile so nobody has to sign in again after the upgrade."""
-        scoped = self._token_path(name)
-        legacy = self.data_dir / f"{_safe(self.user_id)}_google_token.json"
-        if not scoped.exists() and legacy.exists():
-            try:
-                scoped.write_bytes(legacy.read_bytes())
-            except Exception as e:
-                print(f"[backup] could not migrate Google token: {e}")
-        return TokenStore(scoped)
+        return TokenStore(self._token_path(name))
 
     def profile_names(self) -> list[str]:
         return self.profiles.names()
@@ -947,17 +841,17 @@ class BackupManager(QObject):
             if old_token.exists():
                 old_token.replace(self._token_path(target))
         except Exception as e:
-            print(f"[backup] could not move Google token: {e}")
+            print(f"[backup] could not move Dropbox token: {e}")
         self.tokens = self._token_store(target)
         return target
 
     def delete_profile(self) -> bool:
         """Forget this account's backup setup entirely.
 
-        The encrypted files already in Drive are left alone; only the profile
-        and its Google sign-in are removed from this PC."""
+        The encrypted files already in Dropbox are left alone; only the profile
+        and its Dropbox sign-in are removed from this PC."""
         self._timer.stop()
-        for path in self.data_dir.glob(f"{_safe(self.user_id)}_google_token*.json"):
+        for path in list(self.data_dir.glob(f"{_safe(self.user_id)}_dropbox_token*.json")) + list(self.data_dir.glob(f"{_safe(self.user_id)}_google_token*.json")):
             try:
                 path.unlink()
             except OSError:
@@ -981,20 +875,19 @@ class BackupManager(QObject):
         if self.config.provider == "folder":
             return FolderProvider(self.config.folder_path)
 
-        client_id = self.config.client_id or app_credentials()[0]
-        client_secret = self.config.client_secret or app_credentials()[1]
-        return GoogleDriveClient(
-            client_id, client_secret, self.tokens, self.config.folder_name,
-        )
+        key = self.config.client_id or app_key()
+        return DropboxClient(key, self.tokens)
 
     @property
     def provider(self) -> str:
         return self.config.provider
 
     def set_provider(self, provider: str, folder_path: str | None = None) -> None:
-        """Switch between Google Drive and a plain folder.  Config is saved
+        """Switch between Dropbox and a plain folder.  Config is saved
         and the active client rebuilt immediately."""
-        provider = provider if provider in ("drive", "folder") else "drive"
+        if provider == "drive":
+            provider = "dropbox"
+        provider = provider if provider in ("dropbox", "folder") else "dropbox"
         self.config.provider = provider
         if folder_path is not None:
             self.config.folder_path = folder_path
@@ -1036,7 +929,7 @@ class BackupManager(QObject):
         one has to go, because one account keeps exactly one profile here.
         """
         self._timer.stop()
-        for path in self.data_dir.glob(f"{_safe(self.user_id)}_google_token*.json"):
+        for path in list(self.data_dir.glob(f"{_safe(self.user_id)}_dropbox_token*.json")) + list(self.data_dir.glob(f"{_safe(self.user_id)}_google_token*.json")):
             try:
                 path.unlink()
             except OSError:
@@ -1063,16 +956,14 @@ class BackupManager(QObject):
 
     @property
     def sign_in_ready(self) -> bool:
-        """True when 'Sign in with Google' can actually work."""
-        if self.config.provider != "drive":
+        """True when 'Connect Dropbox' can actually work."""
+        if self.config.provider != "dropbox":
             return True
-        return builtin_client_ready() or bool(
-            self.config.client_id and self.config.client_secret
-        )
+        return builtin_app_ready() or bool(self.config.client_id)
 
     @property
     def where(self) -> str:
-        return "your backup folder" if self.provider == "folder" else "Google Drive"
+        return "your backup folder" if self.provider == "folder" else "Dropbox"
 
     def set_enabled(self, enabled: bool) -> None:
         self.config.enabled = bool(enabled)
@@ -1090,8 +981,24 @@ class BackupManager(QObject):
 
     def record(self, peer: str, text: str, mine: bool) -> None:
         """Called for every message, sent or received.  Writes the encrypted
-        local file immediately; the cloud copy is handled by the timer."""
+        local file immediately and schedules a cloud sync soon."""
         self.store.append(peer, text, mine)
+        self.request_sync()
+
+    def request_sync(self, delay: float = 2.5) -> None:
+        """Coalesce message-driven sync requests into one Dropbox round."""
+        if not self.linked or not self.config.enabled or not self.store.enabled:
+            return
+        if self._sync_request_task is not None and not self._sync_request_task.done():
+            return
+        self._sync_request_task = asyncio.ensure_future(self._run_requested_sync(delay))
+
+    async def _run_requested_sync(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        await self.sync_and_backup()
 
     # ---------- timer ----------
 
@@ -1102,7 +1009,7 @@ class BackupManager(QObject):
         self._timer.start(int(_clamp_interval(self.config.interval_minutes)) * 60_000)
 
     def _on_timer(self):
-        asyncio.ensure_future(self.sync_history())
+        asyncio.ensure_future(self.sync_and_backup())
 
     # ---------- link / unlink ----------
 
@@ -1113,7 +1020,7 @@ class BackupManager(QObject):
         ok = False
         self.status_changed.emit(
             "Using your backup folder..." if self.provider == "folder"
-            else "Opening Google sign-in in your browser..."
+            else "Opening Dropbox sign-in in your browser..."
         )
         try:
             info = await asyncio.to_thread(self.client.link)
@@ -1123,10 +1030,12 @@ class BackupManager(QObject):
             self.config.first_run_done = True
             self.save_config()
             self._restart_timer()
+            if self.store.enabled:
+                self.request_sync(delay=1.5)
             if self.provider == "folder":
                 self.status_changed.emit(f"Backing up to {self.client.email}")
             else:
-                self.status_changed.emit(f"Signed in as {email or 'your Google account'}")
+                self.status_changed.emit(f"Signed in as {email or 'your Dropbox account'}")
             ok = True
         except BackupError as e:
             self._last_error = str(e)
@@ -1138,9 +1047,9 @@ class BackupManager(QObject):
             self._busy = False
 
         # First upload has to happen after the busy flag is cleared --
-        # backup_now() refuses to run while another operation holds it.
+        # sync_and_backup() refuses to run while another operation holds it.
         if ok:
-            await self.backup_now(manual=True)
+            await self.sync_and_backup(manual=True)
 
     def unlink(self) -> None:
         self._timer.stop()
@@ -1159,19 +1068,13 @@ class BackupManager(QObject):
     # ---------- account files ----------
 
     def _account_files(self) -> dict:
-        """Everything that makes up this account, minus credentials.
-
-        The Google token belongs to this machine, not the account, so it is
-        never uploaded: restoring on another PC should ask for its own login.
-        """
+        """Everything that makes up this account, minus credentials and
+        per-device state (tokens, device id, stay-signed-in blobs)."""
         import base64
         safe = _safe(self.user_id)
-        skip = (f"{safe}_backup.json", f"{safe}_google_token.json")
         out = {}
         for path in self.data_dir.glob(f"{safe}_*"):
-            if not path.is_file() or path.name in skip:
-                continue
-            if path.name.startswith(f"{safe}_google_token"):
+            if not path.is_file() or _device_specific(path.name):
                 continue
             try:
                 out[path.name] = base64.b64encode(path.read_bytes()).decode("ascii")
@@ -1188,7 +1091,7 @@ class BackupManager(QObject):
                 continue
             if not name.startswith(f"{safe}_") or "\\" in name or "/" in name:
                 continue
-            if "google_token" in name or name.endswith("_backup.json"):
+            if _device_specific(name):
                 continue
             try:
                 self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -1196,6 +1099,12 @@ class BackupManager(QObject):
                 written += 1
             except Exception as e:
                 print(f"[backup] could not restore {name}: {e}")
+        if written:
+            for suffix in ("vault_remember.bin", "sessions_remember.bin"):
+                try:
+                    (self.data_dir / f"{safe}_{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    pass
         return written
 
     def delete_cloud_backups(self) -> int:
@@ -1207,11 +1116,11 @@ class BackupManager(QObject):
             return 0
 
     async def sync_history(self) -> int:
-        """Pull the other devices' history from Drive, merge, then publish
+        """Pull the other devices' history from Dropbox, merge, then publish
         the union. Messages never touch the relay."""
         if self._busy or not self.linked or not self.store.enabled:
             return 0
-        device = _safe(getattr(self, "device_id", None) or "pc")
+        device = _safe(str(self.device_id or "pc"))[:8]
         own = f"sec-history-{_safe(self.user_id)}-{device}.json"
         prefix = f"sec-history-{_safe(self.user_id)}-"
         self._busy = True
@@ -1221,7 +1130,14 @@ class BackupManager(QObject):
             for name, blob in files:
                 if name == own:
                     continue
-                added += self.store.merge_envelope(blob)
+                digest = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+                if digest in self._unreadable_history:
+                    continue
+                merged = self.store.merge_envelope(blob)
+                if merged < 0:
+                    self._unreadable_history.add(digest)
+                else:
+                    added += merged
             if added:
                 self.history_imported.emit(added)
             blob = self.store.export_envelope()
@@ -1238,6 +1154,14 @@ class BackupManager(QObject):
         finally:
             self._busy = False
         return added
+
+    async def sync_and_backup(self, manual: bool = False) -> None:
+        """One full two-way cycle: merge other devices' histories from
+        Dropbox, publish ours, then upload the encrypted account bundle."""
+        if self._busy or not self.linked or not self.store.enabled:
+            return
+        await self.sync_history()
+        await self.backup_now(manual=manual)
 
     async def backup_now(self, manual: bool = False) -> None:
         if self._busy or not self.linked:
@@ -1314,17 +1238,16 @@ class BackupManager(QObject):
     # ---------- lifecycle ----------
 
     async def startup(self) -> None:
-        """Called once the window exists: restore the backup timer.
-
-        Deliberately does not pull anything down on launch.  An account
-        restore replaces the vault, so it must only ever happen when the user
-        asks for it -- never behind their back while they are signed in.
-        """
+        """Called once the window exists: restore the backup timer and do a
+        two-way sync shortly after login/start."""
         if self.linked and self.config.enabled:
             self._restart_timer()
+            self.request_sync(delay=2.5)
 
     def shutdown(self) -> None:
         self._timer.stop()
+        if self._sync_request_task is not None and not self._sync_request_task.done():
+            self._sync_request_task.cancel()
 
 
 # ----------------------------------------------------------------------
@@ -1334,6 +1257,15 @@ class BackupManager(QObject):
 def _safe(value: str) -> str:
     cleaned = "".join(c for c in str(value) if c.isalnum() or c in "-_.")
     return cleaned or "unknown"
+
+
+def _device_specific(name: str) -> bool:
+    return (name.endswith("_backup.json")
+            or name.endswith("_remember.bin")
+            or name.endswith("_device_id.txt")
+            or "dropbox_token" in name
+            or "google_token" in name
+            or "_google" in name)
 
 
 def _glob_safe(value: str) -> str:

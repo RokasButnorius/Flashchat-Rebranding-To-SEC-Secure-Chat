@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.sec.data.AppState
+import com.example.sec.data.BackupProfile
 import com.example.sec.data.Contact
 import com.example.sec.data.Engine
 import com.example.sec.ui.components.Avatar
@@ -358,13 +359,92 @@ fun SettingsScreen(state: AppState) {
             SectionLabel("Message and account backup")
             NeoCard(shadow = 2.dp, contentPadding = PaddingValues(16.dp)) {
                 Text(
-                    "Your encrypted account and messages stay in a file you control. " +
-                        "Export it anywhere, import it on another device - no cloud " +
-                        "account and no permissions involved.",
+                    "Back up your encrypted account and message history to your own " +
+                        "Dropbox, or save it to a file you control. Dropbox only ever " +
+                        "sees ciphertext inside the app's own folder.",
                     style = MaterialTheme.typography.bodySmall,
                     color = InkSoft,
                 )
                 Spacer(Modifier.height(12.dp))
+                if (!state.dropboxConnected) {
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ActionChip(if (state.dropboxBusy) "Connecting..." else "Connect Dropbox") {
+                            if (!state.dropboxBusy) state.dropboxConnect()
+                        }
+                    }
+                } else {
+                    Text(
+                        "Dropbox: " + state.dropboxEmail.ifBlank { "connected" },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GreenDeep,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ActionChip(if (state.dropboxBusy) "Working..." else "Sync & back up now") {
+                            if (!state.dropboxBusy) state.backupNow()
+                        }
+                        ActionChip("Disconnect") { state.dropboxDisconnect() }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            "Automatic backup",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkSoft,
+                        )
+                        Switch(
+                            checked = state.backupProfile?.enabled == true,
+                            onCheckedChange = { state.setBackupEnabled(it) },
+                        )
+                    }
+                    if (state.backupProfile?.enabled == true) {
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            BackupProfile.intervals.forEach { minutes ->
+                                SelectChip(
+                                    text = BackupProfile.label(minutes),
+                                    selected = state.backupProfile?.intervalMinutes == minutes,
+                                    onClick = { state.setBackupInterval(minutes) },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (state.dropboxStatus.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        state.dropboxStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = InkDim,
+                    )
+                }
+                state.backupProfile?.lastBackup?.takeIf { it > 0L }?.let { ts ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Last backup: " + android.text.format.DateFormat.format("d MMM, HH:mm", ts),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = InkDim,
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Or export / import a file manually:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = InkDim,
+                )
+                Spacer(Modifier.height(8.dp))
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -438,6 +518,19 @@ fun SettingsScreen(state: AppState) {
                 }
             }
 
+            if (state.deviceRooted) {
+                SectionLabel("Device warning")
+                NeoCard(shadow = 2.dp, contentPadding = PaddingValues(16.dp)) {
+                    Text(
+                        state.deviceWarning.ifBlank {
+                            "This phone appears to be rooted, so other apps may be able to read SEC's keys."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Danger,
+                    )
+                }
+            }
+
             SectionLabel("Account")
             Box(
                 Modifier
@@ -495,8 +588,32 @@ fun SettingsScreen(state: AppState) {
             },
         )
     }
+
 }
 
+
+@Composable
+private fun SelectChip(text: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) BlueSoft else Card)
+            .border(
+                if (selected) 2.dp else 1.5.dp,
+                if (selected) Blue else LineSoft,
+                RoundedCornerShape(50),
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) Blue else InkSoft,
+        )
+    }
+}
 
 @Composable
 private fun ThemeChip(name: String, selected: Boolean, onClick: () -> Unit) {

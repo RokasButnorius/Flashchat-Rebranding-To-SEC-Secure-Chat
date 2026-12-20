@@ -107,6 +107,8 @@ class CallActivity : ComponentActivity() {
     private var closing = false
     private var sharing by mutableStateOf(false)
     private var hasLocalVideo by mutableStateOf(false)
+    private var linkTier by mutableStateOf(0)
+    private var linkWifi by mutableStateOf(true)
 
     private val micPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -263,6 +265,8 @@ class CallActivity : ComponentActivity() {
                                 }
                             },
                             onEnd = { endCall("Call ended") },
+                            linkTier = linkTier,
+                            linkWifi = linkWifi,
                         )
                         val local = localRenderer
                         if (withVideo && local != null && hasLocalVideo) {
@@ -365,6 +369,12 @@ class CallActivity : ComponentActivity() {
             }
         },
         onEnded = { message -> runOnUiThread { endCall(message) } },
+        onLinkQuality = { tier, wifi ->
+            runOnUiThread {
+                linkTier = tier
+                linkWifi = wifi
+            }
+        },
     )
 
     private fun startTicker() {
@@ -486,6 +496,8 @@ private fun CallScreen(
     onDeafen: () -> Unit,
     onOutput: () -> Unit,
     onEnd: () -> Unit,
+    linkTier: Int,
+    linkWifi: Boolean,
 ) {
     val controls: @Composable () -> Unit = {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -558,6 +570,10 @@ private fun CallScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = InkSoft,
                 )
+                if (linkTier > 0) {
+                    Spacer(Modifier.height(8.dp))
+                    LinkBadge(tier = linkTier, wifi = linkWifi)
+                }
             }
             Spacer(Modifier.weight(1f))
             controls()
@@ -581,9 +597,41 @@ private fun CallScreen(
                 color = InkSoft,
                 textAlign = TextAlign.Center,
             )
+            if (linkTier > 0) {
+                Spacer(Modifier.height(12.dp))
+                LinkBadge(tier = linkTier, wifi = linkWifi)
+            }
             Spacer(Modifier.height(44.dp))
             controls()
         }
+    }
+}
+
+@Composable
+private fun LinkBadge(tier: Int, wifi: Boolean) {
+    val color = if (tier >= 2) Danger else Color(0xFFE0A100)
+    val label = when {
+        wifi && tier >= 2 -> "Bad Wi-Fi"
+        wifi -> "Weak Wi-Fi"
+        tier >= 2 -> "Poor connection"
+        else -> "Weak connection"
+    }
+    val glyph = when {
+        wifi && tier >= 2 -> Glyph.WifiOff
+        wifi -> Glyph.Wifi
+        else -> Glyph.SignalBad
+    }
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(color.copy(alpha = 0.18f))
+            .border(1.dp, color.copy(alpha = 0.55f), RoundedCornerShape(50))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        SecIcon(glyph = glyph, tint = color, size = 14.dp, stroke = 2.dp)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = color)
     }
 }
 

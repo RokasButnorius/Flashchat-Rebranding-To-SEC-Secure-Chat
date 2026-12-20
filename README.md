@@ -1,15 +1,17 @@
 # SEC Secure Chat
 
+[![Build](https://github.com/RokasButnorius/Flashchat-Rebranding-To-SEC-Secure-Chat/actions/workflows/build.yml/badge.svg)](https://github.com/RokasButnorius/Flashchat-Rebranding-To-SEC-Secure-Chat/actions/workflows/build.yml)
+
 **End-to-end encrypted messaging and calling for Windows and Android.**
 
-Project started 2026-06 · Current release **MUO26 V1.0.1** (Major Update Of 2026)
+Project started 2026-06 · Current release **MUO26 V1.1** (Major Update Of 2026)
 Made by [Rokas Butnorius](https://github.com/RokasButnorius)
 
 Desktop and mobile clients talk to a **dumb relay**: it stores ciphertext and the
 social graph, never message plaintext or private keys.
 
 > **Status:** early release. The protocol is stable but the apps are young.
-> Not independently audited - use at your own risk.
+> Not independently audited by a third party. Self-run security audit reports: **https://flashchat.store/security/**
 
 ---
 
@@ -19,9 +21,9 @@ Everything is on the website: **https://flashchat.store**
 
 | Platform | Build | Notes |
 |----------|-------|-------|
-| **Windows** | Installer (`SECSetup-*.exe`) | Per-user install, shortcuts, uninstaller. No admin needed. |
-| **Windows** | Portable (`Sec-*-win64.zip`) | Unpack and run `Sec.exe`. |
-| **Android** | `SEC-MUO26-V1.0.1.apk` | Android 9+, arm64 and x86_64. |
+| **Windows** | Installer (`SECSetup-1.1.exe`) | Per-user install, shortcuts, uninstaller. No admin needed. |
+| **Windows** | Portable (`SEC-MUO26-V1.1-win64.zip`) | Unpack and run `Sec.exe`. |
+| **Android** | `SEC-MUO26-V1.1.apk` | Android 9+, arm64 and x86_64. |
 
 The website also lists every previous build, so older versions stay downloadable.
 
@@ -39,8 +41,13 @@ The website also lists every previous build, so older versions stay downloadable
   - 12-word key: resets your password, can be changed
   - 14-word key: permanent, also lets you reset everything
   - both are sealed with Argon2id and stored as ciphertext
-- **Backup and restore** - an encrypted account bundle (vault, sessions, avatar
-  keys, messages) you export to a file and import on another device
+- **Backup, sync and restore** - encrypted account bundle exported to a file
+  or your own Dropbox app folder; two-way history sync between PC and phone
+  (on login/start, after messages, on demand and on the timer); restore from
+  Dropbox right on the sign-in screen for a new device
+- **Adaptive screen sharing and calls** - H.264 hardware encoding and
+  bitrate/fps/resolution tuning from live connection stats, with a weak/bad
+  Wi-Fi badge on the phone and a connection badge on the PC
 - **Themes** - Midnight Blue, Royal Purple, Ember, Teal (same on both clients)
 - **Profiles, avatars, presence, contacts, blocking**
 - **Background service on Android** - stock notifications for messages and calls
@@ -134,6 +141,14 @@ shared/                 Protocol notes and shared assets
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md). Latest:
+
+### MUO26 V1.1 - 2026-12-20
+- Dropbox encrypted backup, two-way history sync and login-screen restore on PC and Android
+- Sync triggers: login/start, after every message, manual button and timer
+- Calls fixed both ways (ICE queue on PC, correct signaling + candidate parsing, rtc_end)
+- Sharper screen share with hardware H.264 and adaptive bitrate/fps/resolution; weak/bad Wi-Fi badge
+- Android hardening: non-debuggable, cleartext blocked, certificate pins, root check
+- Security audit reports: https://flashchat.store/security/
 
 ### MUO26 V1.0.1 - 2026-12-20
 - Relay protocol gate: outdated clients that do not send the current protocol

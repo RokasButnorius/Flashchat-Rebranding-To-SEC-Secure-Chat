@@ -42,12 +42,12 @@ from assets import play_sound, play_looping
 from theme import (stylesheet, load_theme, save_theme, theme_names,
                    theme_label, avatar_color, ACCENT)
 
-APP_VERSION = "MUO26 V1.0.1"
+APP_VERSION = "MUO26 V1.1"
 UI_STATE = {"theme": "default"}
 from session import GuiSession, BUILT_IN_AVATARS, DATA_DIR
 from crypto.vault import VaultError
 from history import MessageStoreError
-from drive_backup import BackupManager, list_device_profiles
+from dropbox_backup import BackupManager, list_device_profiles
 import calling
 
 
@@ -244,8 +244,6 @@ class SettingsPanel(QWidget):
     closed = Signal()
     saved = Signal()
 
-    OAUTH_HELP_URL = "https://console.cloud.google.com/apis/credentials"
-
     def __init__(self, session: GuiSession, current_bio: str, current_avatar: str,
                  parent=None, backup: BackupManager | None = None,
                  current_picture: str | None = None,
@@ -394,21 +392,20 @@ class SettingsPanel(QWidget):
         wl = QVBoxLayout(self.where_box)
 
         self.drive_radio = QRadioButton(
-            "Google Drive â€” sign in with your own Google account"
+            "Dropbox — sign in with your own Dropbox account"
         )
         self.folder_radio = QRadioButton(
-            "A folder on this PC â€” Google Drive, OneDrive, Dropbox, a USB stick..."
+            "A folder on this PC - OneDrive, Dropbox, a USB stick..."
         )
         self.drive_radio.toggled.connect(self._on_provider_changed)
         self.folder_radio.toggled.connect(self._on_provider_changed)
-        self.drive_radio.setVisible(False)
         wl.addWidget(self.drive_radio)
         wl.addWidget(self.folder_radio)
 
         self.drive_row = QWidget()
         dr = QHBoxLayout(self.drive_row)
         dr.setContentsMargins(24, 0, 0, 0)
-        self.signin_btn = QPushButton("Sign in with Google")
+        self.signin_btn = QPushButton("Connect Dropbox")
         self.signin_btn.setObjectName("AccentButton")
         self.signin_btn.clicked.connect(self._link)
         self.signout_btn = QPushButton("Disconnect")
@@ -444,12 +441,9 @@ class SettingsPanel(QWidget):
         bl.addLayout(interval_row)
 
         actions_row = QHBoxLayout()
-        self.backup_now_btn = QPushButton("Back up now")
+        self.backup_now_btn = QPushButton("Sync & back up now")
         self.backup_now_btn.clicked.connect(self._backup_now)
-        self.import_drive_btn = QPushButton("Restore from backup")
-        self.import_drive_btn.clicked.connect(self._import_drive)
         actions_row.addWidget(self.backup_now_btn)
-        actions_row.addWidget(self.import_drive_btn)
         actions_row.addStretch()
         bl.addLayout(actions_row)
 
@@ -463,52 +457,12 @@ class SettingsPanel(QWidget):
         local_row.addStretch()
         bl.addLayout(local_row)
 
-        # ---- advanced: own OAuth client (developers only) ----
-        self.advanced_check = QCheckBox("Advanced â€” use my own Google app")
-        self.advanced_check.toggled.connect(self._on_advanced_toggle)
-        self.advanced_check.setVisible(False)
-        bl.addWidget(self.advanced_check)
-
-        self.advanced_box = QWidget()
-        av = QVBoxLayout(self.advanced_box)
-        av.setContentsMargins(0, 0, 0, 0)
-
-        creds_row = QHBoxLayout()
-        creds_row.addWidget(QLabel("Google OAuth client"))
-        creds_row.addStretch()
-        help_btn = QPushButton("How to get these")
-        help_btn.clicked.connect(self._oauth_help)
-        creds_row.addWidget(help_btn)
-        av.addLayout(creds_row)
-
-        creds_grid = QGridLayout()
-        creds_grid.addWidget(QLabel("Client ID"), 0, 0)
-        self.client_id_input = QLineEdit()
-        self.client_id_input.setPlaceholderText("...apps.googleusercontent.com")
-        creds_grid.addWidget(self.client_id_input, 0, 1)
-        creds_grid.addWidget(QLabel("Client secret"), 1, 0)
-        self.client_secret_input = QLineEdit()
-        self.client_secret_input.setEchoMode(QLineEdit.Password)
-        self.client_secret_input.setPlaceholderText("GOCSPX-...")
-        creds_grid.addWidget(self.client_secret_input, 1, 1)
-        av.addLayout(creds_grid)
-
-        adv_note = QLabel(
-            "Only needed if this build has no built-in Google app. It does not "
-            "give anyone access to your Drive."
-        )
-        adv_note.setWordWrap(True)
-        adv_note.setStyleSheet("color: #6f86a6; font-size: 10px;")
-        av.addWidget(adv_note)
-
-        self.advanced_box.setVisible(False)
-        self.advanced_box.setEnabled(False)
-        bl.addWidget(self.advanced_box)
 
         note = QLabel(
             "Backups are encrypted with your login passphrase before they leave "
-            "this PC, so Google only ever stores ciphertext. The app can only "
-            "see files it created itself â€” not the rest of your Drive."
+            "this PC, so Dropbox only ever stores ciphertext. The app can only "
+            "see its own app folder (Apps > SEC Secure Chat) — not the rest of "
+            "your Dropbox."
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #6f86a6; font-size: 10px;")
@@ -672,7 +626,10 @@ class SettingsPanel(QWidget):
         self._set_page(self.pages.currentIndex() - 1)
 
     def _show_picker(self) -> None:
-        self._set_page(1)
+        if self.backup is not None and self.backup.has_profile:
+            self._set_page(2)
+        else:
+            self._set_page(1)
 
     def show_main(self) -> None:
         self._set_page(0)
@@ -749,14 +706,20 @@ class SettingsPanel(QWidget):
 
     def select_provider(self, provider: str) -> None:
         """Pre-select a storage choice (used by the first-run offer)."""
-        if self.backup is not None and self.backup.has_profile:
-            self._set_page(2)
-        else:
-            self._set_page(1)
+        if self.backup is not None and not self.backup.has_profile:
+            name = (f"{self.session.user_id} Dropbox" if provider != "folder"
+                    else f"{self.session.user_id} Backup")
+            self.backup.create_profile(name)
+        self._set_page(2)
         if provider == "folder":
             self.folder_radio.setChecked(True)
+            if self.backup is not None and self.backup.provider != "folder":
+                self.backup.set_provider("folder")
         else:
             self.drive_radio.setChecked(True)
+            if self.backup is not None and self.backup.provider != "dropbox":
+                self.backup.set_provider("dropbox")
+        self._refresh_backup_ui()
 
     def _save(self):
         status = self.status_combo.currentData()
@@ -766,7 +729,6 @@ class SettingsPanel(QWidget):
         asyncio.ensure_future(self.session.update_profile(
             bio=self.bio_input.text(), avatar_id=self.selected_avatar,
         ))
-        self._store_credentials()
         self.saved.emit()
         self.closed.emit()
 
@@ -774,11 +736,6 @@ class SettingsPanel(QWidget):
 
     def _refresh_backup_ui(self):
         b = self.backup
-        if b is not None and b.provider == "drive":
-            try:
-                b.set_provider("folder")
-            except Exception:
-                pass
         if b is None:
             self.backup_check.setEnabled(False)
             self.where_box.setEnabled(False)
@@ -801,7 +758,7 @@ class SettingsPanel(QWidget):
 
         if not self.session.message_store.enabled:
             for w in (self.backup_check, self.where_box, self.interval_combo,
-                      self.backup_now_btn, self.import_drive_btn,
+                      self.backup_now_btn,
                       self.export_file_btn, self.import_file_btn,
                       self.profile_rename_btn, self.profile_delete_btn):
                 w.setEnabled(False)
@@ -811,7 +768,7 @@ class SettingsPanel(QWidget):
             return
 
         linked = b.linked
-        is_drive = b.provider == "drive"
+        is_drive = b.provider == "dropbox"
 
         self.backup_check.blockSignals(True)
         self.backup_check.setChecked(bool(b.config.enabled and linked))
@@ -836,18 +793,12 @@ class SettingsPanel(QWidget):
             "Change folder..." if b.config.folder_path else "Choose folder...")
 
         self.backup_now_btn.setEnabled(linked)
-        self.import_drive_btn.setEnabled(linked)
 
         self.interval_combo.blockSignals(True)
         idx = self.interval_combo.findData(b.config.interval_minutes)
         if idx >= 0:
             self.interval_combo.setCurrentIndex(idx)
         self.interval_combo.blockSignals(False)
-
-        if not self.client_id_input.text():
-            self.client_id_input.setText(b.config.client_id)
-        if not self.client_secret_input.text():
-            self.client_secret_input.setText(b.config.client_secret)
 
         count = b.message_count
         bits = [f"{count} message{'s' if count != 1 else ''} saved on this PC (encrypted)"]
@@ -983,19 +934,19 @@ class SettingsPanel(QWidget):
         if self.backup.has_profile:
             answer = QMessageBox.question(
                 self, "Profile already set up",
-                "A Google Drive account is already linked to this profile.\n\n"
+                "A Dropbox account is already linked to this profile.\n\n"
                 "Would you like to delete the profile and make a new one?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return
         name, ok = QInputDialog.getText(
             self, "Create profile", "Name this profile:",
-            text=f"{self.session.user_id} Drive")
+            text=f"{self.session.user_id} Dropbox")
         if not ok or not name.strip():
             return
         created = self.backup.create_profile(name)
         self._set_page(2)
-        if self.backup.provider == "drive" and not self.backup.linked:
+        if self.backup.provider == "dropbox" and not self.backup.linked:
             self._link()
         else:
             self.backup.status_changed.emit(f"Profile '{created}' is ready")
@@ -1019,8 +970,8 @@ class SettingsPanel(QWidget):
         answer = QMessageBox.question(
             self, "Delete profile",
             f"Delete the profile '{name}'?\n\n"
-            "Its Google sign-in is removed from this PC. Backups already in "
-            "Drive are left alone.",
+            "Its Dropbox sign-in is removed from this PC. Backups already in "
+            "Dropbox are left alone.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
@@ -1028,16 +979,6 @@ class SettingsPanel(QWidget):
         self._refresh_backup_ui()
         self._set_page(1)
         self.backup.status_changed.emit(f"Deleted profile '{name}'")
-    def _store_credentials(self):
-        if self.backup is None:
-            return
-        cid = self.client_id_input.text().strip()
-        secret = self.client_secret_input.text().strip()
-        if cid or secret:
-            self.backup.apply_client_settings(cid, secret)
-
-    def _on_advanced_toggle(self, checked: bool):
-        self.advanced_box.setVisible(bool(checked))
 
     def _on_backup_toggle(self, checked: bool):
         if self.backup is None:
@@ -1058,7 +999,7 @@ class SettingsPanel(QWidget):
     def _on_provider_changed(self, checked: bool):
         if self.backup is None or not checked:
             return
-        provider = "drive" if self.drive_radio.isChecked() else "folder"
+        provider = "dropbox" if self.drive_radio.isChecked() else "folder"
         if provider == self.backup.provider:
             return
         self.backup.set_provider(provider)
@@ -1086,24 +1027,20 @@ class SettingsPanel(QWidget):
     def _link(self):
         if self.backup is None:
             return
-        self._store_credentials()
         if not self.backup.sign_in_ready:
             QMessageBox.information(
-                self, "Google sign-in not configured",
-                "This build has no built-in Google app.\n\n"
-                "Either open 'Advanced' below and paste a Google OAuth client, "
-                "or pick 'A folder on this PC' instead â€” that needs no Google "
-                "setup at all.",
+                self, "Dropbox backup not configured",
+                "Dropbox backup isn't available in this build. "
+                "Pick 'A folder on this PC' instead.",
             )
-            self.advanced_check.setChecked(True)
             return
         asyncio.ensure_future(self.backup.link())
-        self.backup_status_lbl.setText("Opening Google sign-in in your browser...")
+        self.backup_status_lbl.setText("Opening Dropbox sign-in in your browser...")
 
     def _unlink(self):
         if self.backup is None:
             return
-        where = "Google Drive" if self.backup.provider == "drive" else "this folder"
+        where = "Dropbox" if self.backup.provider == "dropbox" else "this folder"
         if QMessageBox.question(
             self, "Stop backing up",
             f"Stop backing up to {where}?\n\nMessages already saved stay where "
@@ -1115,11 +1052,7 @@ class SettingsPanel(QWidget):
 
     def _backup_now(self):
         if self.backup is not None:
-            asyncio.ensure_future(self.backup.backup_now(manual=True))
-
-    def _import_drive(self):
-        if self.backup is not None:
-            asyncio.ensure_future(self.backup.import_now(manual=True))
+            asyncio.ensure_future(self.backup.sync_and_backup(manual=True))
 
     def _export_file(self):
         store = self.session.message_store
@@ -1173,24 +1106,6 @@ class SettingsPanel(QWidget):
             self, "Imported",
             f"{added} new message{'s' if added != 1 else ''} added.",
         )
-
-    def _oauth_help(self):
-        webbrowser.open(self.OAUTH_HELP_URL)
-        QMessageBox.information(
-            self, "Google OAuth setup (free)",
-            "1. console.cloud.google.com -> create a project (any name).\n\n"
-            "2. APIs & Services -> Library -> enable 'Google Drive API'.\n\n"
-            "3. OAuth consent screen -> External -> app name + your email -> Save.\n\n"
-            "4. Click 'Publish app' (Testing -> In production). If you skip this, "
-            "Google expires the login every 7 days.\n\n"
-            "5. Credentials -> Create credentials -> OAuth client ID -> "
-            "Desktop app. Copy the client ID and secret into the fields here.\n\n"
-            "6. Click 'Link Google account'. Your browser opens once; after that "
-            "backups run automatically.\n\n"
-            "No billing account or payment is involved. The 'app isn't verified' "
-            "warning is expected -- click Advanced -> Go to app.",
-        )
-
 
 # ---------------------------------------------------------------------------
 # Robust device enumeration helpers
@@ -2310,12 +2225,22 @@ class CallOverlay(QWidget):
         )
         root.addWidget(self.status_lbl)
 
+        link_row = QHBoxLayout()
+        self.link_lbl = QLabel("")
+        self.link_lbl.setAlignment(Qt.AlignCenter)
+        self.link_lbl.setVisible(False)
+        link_row.addStretch()
+        link_row.addWidget(self.link_lbl)
+        link_row.addStretch()
+        root.addLayout(link_row)
+
         self.call_manager = calling.CallManager(
             self.session,
             on_remote_track=self._on_remote_track,
             on_call_ended=self._on_call_ended,
             on_state_change=self._on_state_change,
             on_video_frame=self._on_video_frame,
+            on_link_quality=self._on_link_quality,
         )
 
         # 60 ms tick drives the green voice edges
@@ -2839,7 +2764,7 @@ class CallOverlay(QWidget):
             self.set_status("No camera found â€” starting voice only.", "warn")
         asyncio.ensure_future(self.call_manager.start_call(
             self.peer_id, mic_device=self.mic_device, camera_device=cam,
-            speaker_device=self.speaker_device,
+            speaker_device=self.speaker_device, with_video=self.video_call,
         ))
 
     def _accept_incoming(self):
@@ -2915,6 +2840,22 @@ class CallOverlay(QWidget):
         if getattr(track, "kind", "") == "video":
             self.answered = True
             self.stage.set_answered()
+
+    def _on_link_quality(self, label):
+        if not label:
+            self.link_lbl.setVisible(False)
+            return
+        poor = label.startswith("Poor")
+        colour = "#ff8080" if poor else "#f5c542"
+        fill = "rgba(255, 128, 128, 30)" if poor else "rgba(245, 197, 66, 26)"
+        edge = "rgba(255, 128, 128, 95)" if poor else "rgba(245, 197, 66, 90)"
+        self.link_lbl.setStyleSheet(
+            f"color: {colour}; font-size: 12px; font-weight: 600;"
+            f" background: {fill}; border: 1px solid {edge};"
+            " border-radius: 11px; padding: 3px 10px;"
+        )
+        self.link_lbl.setText(label)
+        self.link_lbl.setVisible(True)
 
     def _on_video_frame(self, pil_image):
         if pil_image is None:
@@ -3147,6 +3088,13 @@ class LoginDialog(QDialog):
         restore_file_btn.setCursor(Qt.PointingHandCursor)
         restore_file_btn.clicked.connect(self._restore_from_file)
         recover_row.addWidget(restore_file_btn)
+        restore_db_btn = QPushButton("Restore from Dropbox")
+        restore_db_btn.setFlat(True)
+        restore_db_btn.setStyleSheet(
+            f"color: {ACCENT}; font-size: 11px; background: transparent; border: none;")
+        restore_db_btn.setCursor(Qt.PointingHandCursor)
+        restore_db_btn.clicked.connect(self._restore_from_dropbox)
+        recover_row.addWidget(restore_db_btn)
         recover_row.addStretch()
         layout.addLayout(recover_row)
 
@@ -3184,6 +3132,86 @@ class LoginDialog(QDialog):
         QMessageBox.information(
             self, "Account restored",
             f"{user_id} is now on this PC. Sign in with its password.",
+        )
+        self.user_input.setText(user_id)
+        self.pass_input.setText(password)
+
+    def _restore_from_dropbox(self):
+        from dropbox_backup import DropboxClient, TokenStore, app_key, ProfileSet, _safe
+        from session import DATA_DIR, restore_bundle
+
+        user = self.user_input.text().strip()
+        if not user:
+            user, ok = QInputDialog.getText(self, "Restore from Dropbox", "Username:")
+            if not ok or not user.strip():
+                return
+            user = user.strip()
+
+        tmp_token = Path(DATA_DIR) / "dropbox_login_token.json"
+        store = TokenStore(tmp_token)
+        try:
+            client = DropboxClient(app_key(), store)
+            if not client.linked:
+                QMessageBox.information(
+                    self, "Restore from Dropbox",
+                    "Your browser will open so you can sign in to Dropbox.\n"
+                    "Keep this window open until it finishes.")
+                client.link()
+            name = f"sec-account-{_safe(user)}.json"
+            payload = client.download_named(name)
+            if not payload:
+                raise RuntimeError(
+                    f"No Dropbox backup found for {user}.\n\n"
+                    "Connect the same Dropbox account that backed the account up.")
+            token = store.load() or {}
+        except Exception as e:
+            try:
+                tmp_token.unlink()
+            except Exception:
+                pass
+            QMessageBox.critical(self, "Could not restore from Dropbox", str(e))
+            return
+
+        password, ok = QInputDialog.getText(
+            self, "Restore from Dropbox",
+            f"Password for {user}'s backup:", QLineEdit.Password)
+        if not ok or not password:
+            try:
+                tmp_token.unlink()
+            except Exception:
+                pass
+            return
+        try:
+            user_id = restore_bundle(payload, password)
+        except Exception as e:
+            try:
+                tmp_token.unlink()
+            except Exception:
+                pass
+            QMessageBox.critical(self, "Could not restore", str(e))
+            return
+
+        try:
+            safe = _safe(user_id)
+            TokenStore(Path(DATA_DIR) / f"{safe}_dropbox_token__Default.json").save(token)
+            profiles = ProfileSet(Path(DATA_DIR) / f"{safe}_backup.json")
+            current = profiles.current
+            current.provider = "dropbox"
+            current.enabled = True
+            current.first_run_done = True
+            current.google_email = token.get("email", "") or ""
+            profiles.active = current.name
+            profiles.save()
+        except Exception as e:
+            print(f"[restore] could not set up Dropbox backup: {e}")
+        try:
+            tmp_token.unlink()
+        except Exception:
+            pass
+        QMessageBox.information(
+            self, "Account restored",
+            f"{user_id} is now on this PC, and Dropbox sync is connected.\n"
+            "Sign in with its password.",
         )
         self.user_input.setText(user_id)
         self.pass_input.setText(password)
@@ -3392,24 +3420,31 @@ class MainWindow(QMainWindow):
                     "your passphrase.")
         box.setInformativeText(
             "Want a spare copy in case this PC is lost or breaks?\n\n"
-            "A folder can be Google Drive for Desktop, OneDrive, or a USB stick. "
-            "We never get a copy and cannot read it."
+            "Back it up to your own Dropbox (encrypted, only ciphertext reaches "
+            "Dropbox), save it to file, or pick a folder such as OneDrive, "
+            "Dropbox or a USB stick. We never get a copy and cannot read it."
         )
+        dropbox_btn = box.addButton("Back up to Dropbox", QMessageBox.AcceptRole)
         folder_btn = box.addButton("Back up to a folder", QMessageBox.AcceptRole)
         file_btn = box.addButton("Save a copy to file", QMessageBox.AcceptRole)
         local_btn = box.addButton("Just this PC", QMessageBox.AcceptRole)
         box.addButton("Ask me later", QMessageBox.RejectRole)
-        box.setDefaultButton(folder_btn)
+        box.setDefaultButton(dropbox_btn)
         box.exec()
 
         clicked = box.clickedButton()
-        if clicked not in (folder_btn, file_btn, local_btn):
+        if clicked not in (dropbox_btn, folder_btn, file_btn, local_btn):
             return  # "ask me later": record nothing, offer again next launch
 
         b.config.first_run_done = True
         b.save_config()
 
-        if clicked is folder_btn:
+        if clicked is dropbox_btn:
+            self._open_settings(start="dropbox")
+            panel = getattr(self, "_settings_panel", None)
+            if panel is not None and not self.backup.linked:
+                panel._link()
+        elif clicked is folder_btn:
             self._open_settings(start="folder")
         elif clicked is file_btn:
             self._export_file()
@@ -3991,7 +4026,7 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self, "Start fresh",
             f"{message}\n\nYes deletes this PC's SEC account data and the "
-            f"Google Drive backup for this account. You will sign up again.",
+            f"Dropbox backup for this account. You will sign up again.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
         )
         try:
@@ -4023,7 +4058,7 @@ class MainWindow(QMainWindow):
         self.chat_history.setdefault(peer_id, []).append(
             (peer_id if not mine else self.session.user_id, text, mine)
         )
-        # Persist encrypted (local file) -- the Drive copy happens on a timer.
+        # Persist encrypted (local file) -- the Dropbox copy happens on a timer.
         self.backup.record(peer_id, text, mine)
         if peer_id == self.active_peer:
             self.messages_layout.insertWidget(

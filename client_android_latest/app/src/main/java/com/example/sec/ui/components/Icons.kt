@@ -19,9 +19,12 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -35,6 +38,7 @@ import androidx.compose.ui.unit.dp
 enum class Glyph {
     Back, Send, Search, Sliders, Plus, Close, Copy, Check, Lock, Chevron,
     Mic, MicOff, Speaker, Headphones, Hangup, Phone, Bluetooth, Camera, Screen,
+    Wifi, WifiOff, SignalBad,
 }
 
 private fun vectorFor(glyph: Glyph): ImageVector? = when (glyph) {
@@ -57,6 +61,9 @@ private fun vectorFor(glyph: Glyph): ImageVector? = when (glyph) {
     Glyph.Bluetooth -> Icons.Filled.Bluetooth
     Glyph.Camera -> Icons.Filled.Videocam
     Glyph.Screen -> Icons.Filled.ScreenShare
+    Glyph.Wifi -> Icons.Filled.Wifi
+    Glyph.WifiOff -> Icons.Filled.WifiOff
+    Glyph.SignalBad -> Icons.Filled.SignalCellularAlt
 }
 
 @Composable
