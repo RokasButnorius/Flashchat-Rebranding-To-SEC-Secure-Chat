@@ -11,7 +11,10 @@ Desktop and mobile clients talk to a **dumb relay**: it stores ciphertext and th
 social graph, never message plaintext or private keys.
 
 > **Status:** early release. The protocol is stable but the apps are young.
-> Not independently audited by a third party. Self-run security audit reports: **https://flashchat.store/security/**
+> Not independently audited by a third party. Security audit reports and
+> third-party scans: **https://flashchat.store/security/** - found a problem?
+> Report it privately: see [SECURITY.md](SECURITY.md) or email
+> rokasbutnorius12@gmail.com.
 
 ---
 

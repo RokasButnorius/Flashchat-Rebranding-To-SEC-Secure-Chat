@@ -55,7 +55,12 @@ and screen-share fixes, and Android security hardening.
   RootBeer startup integrity check with a warning in Settings.
 - Removed leftover Google Drive / Google OAuth UI and strings; removed test
   fixtures from the desktop bundle and moved call logs to the user data folder.
-- Self-run security audit reports: https://flashchat.store/security/
+- Self-run security audit report and bug-reporting policy:
+  https://flashchat.store/security/ (see also `SECURITY.md`).
+- Third-party automated scans for this release: AppKavo APK audit 89/100
+  (https://appkavo.com/report/2cfe5032e190, PDF mirrored on the security page)
+  and VirusTotal 0/67 detections for the APK and 0/65 for the Windows installer
+  (20 December 2026).
 
 ### Versions
 - Desktop: MUO26 V1.1, installer `SECSetup-1.1.exe`, portable
