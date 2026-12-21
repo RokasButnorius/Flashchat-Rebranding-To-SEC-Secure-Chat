@@ -3915,9 +3915,8 @@ class MainWindow(QMainWindow):
         self._handle_contact_removed(peer_id)
 
     def _handle_contacts_list(self, contacts):
-        if not contacts:
-            # A transient empty answer must not wipe the friend list.
-            return
+        # contacts_list is the authoritative accepted-friend list, including
+        # the valid empty case (all friends removed while offline).
         fresh = {}
         for c in contacts:
             uid = c.get("id")
@@ -4080,6 +4079,10 @@ class MainWindow(QMainWindow):
             )
 
     def _peer_picture(self, peer_id) -> str | None:
+        # Pictures are shown only for accepted friends and for yourself.
+        own = getattr(self.session, "user_id", None)
+        if peer_id != own and not self._is_friend(peer_id):
+            return None
         try:
             path = self.session.avatar_store.picture_path(peer_id)
         except Exception:
@@ -4087,6 +4090,9 @@ class MainWindow(QMainWindow):
         return str(path) if path else None
 
     def _handle_avatar(self, user_id, path):
+        own = getattr(self.session, "user_id", None)
+        if user_id != own and not self._is_friend(user_id):
+            return
         if user_id == self.session.user_id:
             apply_avatar(self.my_avatar_lbl, self.session.user_id, size=44, picture_path=path)
             try:

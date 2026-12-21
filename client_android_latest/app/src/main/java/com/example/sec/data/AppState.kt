@@ -1129,27 +1129,36 @@ class AppState(
                 "avatar" -> {
                     val user = event.optString("user")
                     val path = event.optString("path")
-                    if (user.isNotBlank()) {
+                    // Only your own picture and accepted friends' pictures are shown.
+                    if (user.isNotBlank() && (user == userId || isFriend(user))) {
                         if (path.isBlank()) avatarPaths.remove(user) else avatarPaths[user] = path
                     }
                 }
 
                 "contacts" -> {
+                    // contacts_list is the authoritative accepted-friend list,
+                    // including the valid empty case (all friends removed).
                     val incoming0 = event.optJSONArray("contacts")
-                    if (incoming0 == null || incoming0.length() == 0) {
-                        // An empty answer is usually transient; keep the list.
-                    } else {
-                        friendIds.clear()
-                        for (i in 0 until incoming0.length()) {
-                            val incoming = incoming0.optJSONObject(i)?.toContact() ?: continue
-                            if (incoming.userId.isBlank()) continue
-                            friendIds[incoming.userId] = true
-                            val existing = contacts[incoming.userId]
-                            contacts[incoming.userId] = incoming.copy(
-                                lastText = existing?.lastText ?: incoming.lastText,
-                                lastTs = existing?.lastTs ?: incoming.lastTs,
-                            )
-                        }
+                    val freshIds = HashSet<String>()
+                    val fresh = HashMap<String, Contact>()
+                    for (i in 0 until (incoming0?.length() ?: 0)) {
+                        val incoming = incoming0?.optJSONObject(i)?.toContact() ?: continue
+                        if (incoming.userId.isBlank()) continue
+                        freshIds.add(incoming.userId)
+                        val existing = contacts[incoming.userId]
+                        fresh[incoming.userId] = incoming.copy(
+                            lastText = existing?.lastText ?: incoming.lastText,
+                            lastTs = existing?.lastTs ?: incoming.lastTs,
+                        )
+                    }
+                    friendIds.clear()
+                    for (id in freshIds) friendIds[id] = true
+                    for (id in contacts.keys.toList()) {
+                        if (id != userId && id !in freshIds) contacts.remove(id)
+                    }
+                    for ((id, contact) in fresh) contacts[id] = contact
+                    for (id in avatarPaths.keys.toList()) {
+                        if (id != userId && id !in freshIds) avatarPaths.remove(id)
                     }
                 }
 

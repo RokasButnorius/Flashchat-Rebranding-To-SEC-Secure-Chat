@@ -120,11 +120,13 @@ fun ChatScreen(state: AppState) {
 
             Avatar(
                 name = peer,
-                avatarId = contact?.avatarId ?: "default",
+                avatarId = if (state.isFriend(peer)) (contact?.avatarId ?: "default") else "default",
                 online = contact?.online == true,
                 size = 40.dp,
-                modifier = Modifier.clickable { showProfile = true },
-                imagePath = state.avatarPaths[peer],
+                modifier = Modifier
+                    .alpha(if (state.isFriend(peer)) 1f else 0.35f)
+                    .clickable { showProfile = true },
+                imagePath = if (state.isFriend(peer)) state.avatarPaths[peer] else null,
             )
 
             Spacer(Modifier.width(10.dp))

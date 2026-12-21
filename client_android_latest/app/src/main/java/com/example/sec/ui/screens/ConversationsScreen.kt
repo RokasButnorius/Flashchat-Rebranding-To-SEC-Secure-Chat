@@ -263,6 +263,7 @@ fun ConversationsScreen(state: AppState) {
                 items(state.sortedContacts, key = { it.userId }) { contact ->
                     ContactRow(
                         contact = contact,
+                        friend = state.isFriend(contact.userId),
                         imagePath = state.avatarPaths[contact.userId],
                         onClick = { state.openChat(contact.userId) },
                     )
@@ -273,7 +274,7 @@ fun ConversationsScreen(state: AppState) {
 }
 
 @Composable
-private fun ContactRow(contact: Contact, imagePath: String?, onClick: () -> Unit) {
+private fun ContactRow(contact: Contact, friend: Boolean, imagePath: String?, onClick: () -> Unit) {
     NeoCard(
         shape = RoundedCornerShape(16.dp),
         shadow = 2.dp,
@@ -283,10 +284,11 @@ private fun ContactRow(contact: Contact, imagePath: String?, onClick: () -> Unit
         Row(verticalAlignment = Alignment.CenterVertically) {
             Avatar(
                 name = contact.userId,
-                avatarId = contact.avatarId,
+                avatarId = if (friend) contact.avatarId else "default",
                 online = contact.online,
                 size = 46.dp,
-                imagePath = imagePath,
+                modifier = Modifier.alpha(if (friend) 1f else 0.35f),
+                imagePath = if (friend) imagePath else null,
             )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {

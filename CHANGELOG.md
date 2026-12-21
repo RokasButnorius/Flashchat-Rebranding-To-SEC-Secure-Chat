@@ -32,6 +32,8 @@ Relay protocol bumped to 3; older builds are asked to update.
   The Persons Profile Isnt Grayed Out". The relay enforces this
   (`not_friends`) and does not forward non-friend calls.
 - Removing a friend removes the friendship on both sides.
+- Pictures of removed friends are deleted from the cache, and a non-friend
+  never gets a profile photo shown on PC or Android (grey placeholder only).
 
 ### Profiles and privacy
 - Profiles and avatars are visible to accepted friends only: search results

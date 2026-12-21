@@ -33,9 +33,9 @@ For MUO26 V1.1.1 (21 December 2026):
 - self-conducted static audit report (PDF, Android APK + Windows desktop),
   including review of the encrypted LAN sync, friend-request enforcement and
   profile/avatar privacy code
-- Bandit 0 high / 0 medium / 91 low across 9,640 lines of first-party Python;
+- Bandit 0 high / 0 medium / 91 low across 9,651 lines of first-party Python;
   pip-audit 0 known vulnerabilities across 34 packages
-- VirusTotal - 0/67 detections on `SEC-MUO26-V1.1.1.apk`, 0/66 on
+- VirusTotal - 0/65 detections on `SEC-MUO26-V1.1.1.apk`, 0/67 on
   `SECSetup-1.1.1.exe` (21 December 2026)
 
 For MUO26 V1.1 (20 December 2026):

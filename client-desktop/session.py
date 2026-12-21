@@ -467,6 +467,15 @@ class GuiSession:
             self._friend_ids = {
                 c.get("id") for c in contacts if isinstance(c, dict) and c.get("id")
             }
+            # Friendships removed while this device was offline must also drop
+            # the cached picture so non-friends never show a profile photo.
+            for gone in old_friends - self._friend_ids:
+                if gone and self.avatar_store.peer(gone):
+                    self.avatar_store.clear_peer(gone)
+                    self.avatar_store.clear_picture(gone)
+                    self.avatar_store.save()
+                    if self.on_avatar:
+                        self.on_avatar(gone, None)
             if self.on_contacts_list:
                 self.on_contacts_list(contacts)
             if self.on_friend_requests:
