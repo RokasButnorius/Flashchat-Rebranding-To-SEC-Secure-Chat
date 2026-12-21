@@ -94,7 +94,7 @@ class LanSync:
         loop = asyncio.get_running_loop()
         for port in (self.prefer_port, 0):
             try:
-                self._server = await asyncio.start_server(self._handle_tcp, "0.0.0.0", port)
+                self._server = await asyncio.start_server(self._handle_tcp, "0.0.0.0", port)  # nosec B104 - LAN listener
                 self.tcp_port = self._server.sockets[0].getsockname()[1]
                 break
             except OSError:
@@ -105,7 +105,7 @@ class LanSync:
         try:
             await loop.create_datagram_endpoint(
                 lambda: _UdpProtocol(self),
-                local_addr=("0.0.0.0", self.discovery_port),
+                local_addr=("0.0.0.0", self.discovery_port),  # nosec B104 - LAN discovery
                 allow_broadcast=True,
             )
         except Exception as exc:
