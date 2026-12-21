@@ -161,6 +161,25 @@ object Engine {
         mod().callAttr("add_contact", userId)
     }
 
+    fun acceptFriendRequest(userId: String): Result<Unit> = call {
+        mod().callAttr("accept_friend_request", userId)
+    }
+
+    fun declineFriendRequest(userId: String): Result<Unit> = call {
+        mod().callAttr("decline_friend_request", userId)
+    }
+
+    fun lanSyncNow(): Int = try {
+        val result = mod().callAttr("lan_sync_now")
+        if (result.callAttr("__getitem__", "ok").toBoolean()) {
+            result.callAttr("__getitem__", "added").toInt()
+        } else {
+            0
+        }
+    } catch (t: Throwable) {
+        0
+    }
+
     fun listContacts(): Result<Unit> = call {
         mod().callAttr("list_contacts")
     }

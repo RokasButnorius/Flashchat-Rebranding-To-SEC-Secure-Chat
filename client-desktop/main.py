@@ -42,7 +42,7 @@ from assets import play_sound, play_looping
 from theme import (stylesheet, load_theme, save_theme, theme_names,
                    theme_label, avatar_color, ACCENT)
 
-APP_VERSION = "MUO26 V1.1"
+APP_VERSION = "MUO26 V1.1.1"
 UI_STATE = {"theme": "default"}
 from session import GuiSession, BUILT_IN_AVATARS, DATA_DIR
 from crypto.vault import VaultError
@@ -291,10 +291,6 @@ class SettingsPanel(QWidget):
         profile_box = QGroupBox("Profile")
         pl = QVBoxLayout(profile_box)
 
-        pl.addWidget(QLabel("Bio"))
-        self.bio_input = QLineEdit(current_bio)
-        pl.addWidget(self.bio_input)
-
         status_row = QHBoxLayout()
         status_row.addWidget(QLabel("Status"))
         self.status_combo = QComboBox()
@@ -431,13 +427,13 @@ class SettingsPanel(QWidget):
         bl.addWidget(self.where_box)
 
         interval_row = QHBoxLayout()
-        interval_row.addWidget(QLabel("Back up every"))
-        self.interval_combo = QComboBox()
-        for minutes, label in BackupManager.INTERVAL_CHOICES:
-            self.interval_combo.addItem(label, minutes)
-        self.interval_combo.currentIndexChanged.connect(self._on_interval_changed)
-        interval_row.addWidget(self.interval_combo)
-        interval_row.addStretch()
+        self.interval_label = QLabel(
+            "Syncs automatically every 10 seconds (devices on the same network "
+            "sync directly, otherwise via Dropbox)."
+        )
+        self.interval_label.setWordWrap(True)
+        self.interval_label.setStyleSheet("color: #8aa4c8; font-size: 11px;")
+        interval_row.addWidget(self.interval_label)
         bl.addLayout(interval_row)
 
         actions_row = QHBoxLayout()
@@ -727,7 +723,7 @@ class SettingsPanel(QWidget):
         if self.selected_status != self.initial_status:
             asyncio.ensure_future(self.session.set_status(self.selected_status))
         asyncio.ensure_future(self.session.update_profile(
-            bio=self.bio_input.text(), avatar_id=self.selected_avatar,
+            avatar_id=self.selected_avatar,
         ))
         self.saved.emit()
         self.closed.emit()
@@ -757,7 +753,7 @@ class SettingsPanel(QWidget):
             self.profile_caption.setText("No profile yet")
 
         if not self.session.message_store.enabled:
-            for w in (self.backup_check, self.where_box, self.interval_combo,
+            for w in (self.backup_check, self.where_box, self.interval_label,
                       self.backup_now_btn,
                       self.export_file_btn, self.import_file_btn,
                       self.profile_rename_btn, self.profile_delete_btn):
@@ -793,12 +789,6 @@ class SettingsPanel(QWidget):
             "Change folder..." if b.config.folder_path else "Choose folder...")
 
         self.backup_now_btn.setEnabled(linked)
-
-        self.interval_combo.blockSignals(True)
-        idx = self.interval_combo.findData(b.config.interval_minutes)
-        if idx >= 0:
-            self.interval_combo.setCurrentIndex(idx)
-        self.interval_combo.blockSignals(False)
 
         count = b.message_count
         bits = [f"{count} message{'s' if count != 1 else ''} saved on this PC (encrypted)"]
@@ -1017,12 +1007,6 @@ class SettingsPanel(QWidget):
         self.backup.set_enabled(True)
         self._refresh_backup_ui()
         asyncio.ensure_future(self.backup.link())
-
-    def _on_interval_changed(self, _index):
-        if self.backup is not None:
-            minutes = self.interval_combo.currentData()
-            if minutes:
-                self.backup.set_interval(int(minutes))
 
     def _link(self):
         if self.backup is None:
@@ -3346,6 +3330,8 @@ class MainWindow(QMainWindow):
 
         self.active_peer = None
         self.contacts = {}
+        self.friend_requests_in = []
+        self.friend_requests_out = []
         self.chat_history = {}
         self.my_avatar_id = "default"
         self.my_status = "online"
@@ -3368,6 +3354,20 @@ class MainWindow(QMainWindow):
         )
         self.backup.history_imported.connect(self._on_history_imported)
         self.backup.status_changed.connect(self._on_backup_status)
+        try:
+            from lan_sync import LanSync
+            if session.private_keys:
+                self.lan_sync = LanSync(
+                    session.user_id,
+                    session.device_id or "pc",
+                    session.private_keys["identity_x25519_private"],
+                    get_blob=lambda: self.backup.store.export_envelope() or "",
+                    merge_blob=self._merge_lan_blob,
+                    log=lambda message: print(f"[lan] {message}"),
+                )
+                self.backup.lan = self.lan_sync
+        except Exception as exc:
+            print(f"[lan] could not initialise LAN sync: {exc}")
 
         self._build_ui()
         self._wire_session_hooks()
@@ -3378,19 +3378,16 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(400, lambda: threading.Thread(
             target=lambda: _safe_list("refresh_camera_devices"), daemon=True).start())
 
-        # Profiles (bio / built-in avatar / status) are re-pulled periodically
-        # and whenever the window regains focus, so a friend's changes show up
-        # without restarting the app.
+        # Friends' profiles and avatar versions are re-checked on launch and
+        # every 10 seconds; a picture is only downloaded when its version
+        # actually changed (friends only).
         self._avatar_asked = {}
         self._profile_timer = QTimer(self)
-        self._profile_timer.setInterval(90_000)
+        self._profile_timer.setInterval(10_000)
         self._profile_timer.timeout.connect(self._sync_profiles)
         self._profile_timer.start()
 
         asyncio.ensure_future(self.session.list_contacts())
-        # Refresh any custom pictures we already have keys for.
-        for peer in self.session.avatar_store.peer_ids():
-            asyncio.ensure_future(self.session.request_avatar(peer))
 
         # Pull down anything this account backed up from another PC, then
         # start the periodic upload timer.
@@ -3483,6 +3480,15 @@ class MainWindow(QMainWindow):
         self._rebuild_message_view()
         print(f"[history] imported {added} message(s)")
 
+    def _merge_lan_blob(self, blob: str) -> int:
+        added = self.session.message_store.merge_envelope(blob)
+        if added > 0:
+            self.backup.history_imported.emit(added)
+            # Push the union to Dropbox shortly so offline devices get it too.
+            self.backup.request_sync(delay=0.8)
+            return added
+        return max(0, added)
+
     def _on_backup_status(self, text: str):
         self.statusBar().showMessage(text, 6000)
 
@@ -3536,9 +3542,6 @@ class MainWindow(QMainWindow):
         self.my_status_lbl = QLabel("")
         self.my_status_lbl.setStyleSheet("font-size: 11px;")
         name_col.addWidget(self.my_status_lbl)
-        self.my_bio_lbl = QLabel("")
-        self.my_bio_lbl.setStyleSheet("color: #8aa4c8; font-size: 11px;")
-        name_col.addWidget(self.my_bio_lbl)
         profile_row.addLayout(name_col)
         profile_row.addStretch()
         settings_btn = QPushButton()
@@ -3561,6 +3564,15 @@ class MainWindow(QMainWindow):
         self.search_results_list.setVisible(False)
         self.search_results_list.itemClicked.connect(self._on_search_result_clicked)
         sb_layout.addWidget(self.search_results_list)
+
+        self.requests_list = QListWidget()
+        self.requests_list.setTextElideMode(Qt.ElideRight)
+        self.requests_list.setMaximumHeight(110)
+        self.requests_list.setVisible(False)
+        self.requests_list.itemClicked.connect(self._on_request_clicked)
+        self.requests_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.requests_list.customContextMenuRequested.connect(self._requests_context_menu)
+        sb_layout.addWidget(self.requests_list)
 
         friends_header = QHBoxLayout()
         friends_header.addWidget(self._section_label("FRIENDS"))
@@ -3701,6 +3713,8 @@ class MainWindow(QMainWindow):
         s.on_contacts_list = self._handle_contacts_list
         s.on_contact_added = self._handle_contact_added
         s.on_contact_removed = self._handle_contact_removed
+        s.on_friend_requests = self._handle_friend_requests
+        s.on_friend_event = self._handle_friend_event
         s.on_blocked = self._handle_blocked
         s.on_unblocked = lambda uid: None
         s.on_rtc_signal = self._handle_rtc_signal
@@ -3731,28 +3745,110 @@ class MainWindow(QMainWindow):
     def _handle_search_results(self, results):
         self.search_results_list.clear()
         self.search_results_list.setVisible(bool(results))
+        labels = {
+            "friends": "friend - open chat",
+            "outgoing": "request sent",
+            "incoming": "accept friend request",
+            "none": "add friend",
+        }
         for r in results:
-            item = QListWidgetItem(r["id"])
-            item.setData(Qt.UserRole, r["id"])
-            av = assets.avatar_icon(r.get("avatar_id", "default")) if hasattr(assets, "avatar_icon") else None
-            if av:
-                item.setIcon(av)
+            uid = r["id"]
+            relation = r.get("relation") or "none"
+            item = QListWidgetItem(f"{uid}   —   {labels.get(relation, 'add friend')}")
+            item.setData(Qt.UserRole, uid)
+            item.setData(Qt.UserRole + 1, relation)
+            if relation == "friends":
+                pm = picture_pixmap(self._peer_picture(uid), 28)
+                if pm is None:
+                    pm = plain_avatar_pixmap(uid, r.get("avatar_id", "default"), None, 28)
+                item.setIcon(QIcon(pm))
+            else:
+                # Not friends yet: grey card, no photo is fetched or shown.
+                item.setIcon(QIcon(plain_avatar_pixmap("?", "default", None, 28)))
+                item.setForeground(QColor("#7d8ca3"))
             self.search_results_list.addItem(item)
 
     def _on_search_result_clicked(self, item):
         contact_id = item.data(Qt.UserRole)
-        asyncio.ensure_future(self.session.add_contact(contact_id))
+        relation = item.data(Qt.UserRole + 1) or "none"
+        if relation == "friends":
+            self._select_peer(contact_id)
+        elif relation == "incoming":
+            asyncio.ensure_future(self.session.accept_friend_request(contact_id))
+        elif relation == "outgoing":
+            QMessageBox.information(
+                self, "Friend request",
+                f"Waiting for {contact_id} to accept your friend request.")
+        else:
+            asyncio.ensure_future(self.session.add_contact(contact_id))
         self.search_input.clear()
         self.search_results_list.setVisible(False)
 
+    def _handle_friend_requests(self, incoming, outgoing):
+        self.friend_requests_in = list(incoming or [])
+        self.friend_requests_out = list(outgoing or [])
+        self._refresh_requests_list()
+
+    def _refresh_requests_list(self):
+        requests = getattr(self, "requests_list", None)
+        if requests is None:
+            return
+        requests.clear()
+        for uid in self.friend_requests_in:
+            item = QListWidgetItem(f"{uid}  —  accept friend request")
+            item.setData(Qt.UserRole, "in")
+            item.setData(Qt.UserRole + 1, uid)
+            item.setIcon(QIcon(plain_avatar_pixmap(uid, "default", None, 28)))
+            requests.addItem(item)
+        for uid in self.friend_requests_out:
+            item = QListWidgetItem(f"{uid}  —  request sent")
+            item.setData(Qt.UserRole, "out")
+            item.setData(Qt.UserRole + 1, uid)
+            item.setIcon(QIcon(plain_avatar_pixmap(uid, "default", None, 28)))
+            item.setForeground(QColor("#7d8ca3"))
+            requests.addItem(item)
+        requests.setVisible(bool(self.friend_requests_in or self.friend_requests_out))
+
+    def _on_request_clicked(self, item):
+        kind = item.data(Qt.UserRole)
+        uid = item.data(Qt.UserRole + 1)
+        if kind == "in":
+            asyncio.ensure_future(self.session.accept_friend_request(uid))
+        else:
+            QMessageBox.information(
+                self, "Friend request",
+                f"Waiting for {uid} to accept your friend request.")
+
+    def _requests_context_menu(self, pos):
+        item = self.requests_list.itemAt(pos)
+        if item is None or item.data(Qt.UserRole) != "in":
+            return
+        uid = item.data(Qt.UserRole + 1)
+        menu = QMenu(self)
+        decline = menu.addAction("Decline request")
+        if menu.exec(self.requests_list.mapToGlobal(pos)) == decline:
+            asyncio.ensure_future(self.session.decline_friend_request(uid))
+
+    def _handle_friend_event(self, kind, target=""):
+        if kind == "request":
+            play_sound("message_received")
+            self._notify("Friend request", f"{target} wants to be friends")
+            self.statusBar().showMessage(f"Friend request from {target}", 6000)
+        elif kind == "accepted":
+            self.statusBar().showMessage(f"{target} accepted your friend request", 6000)
+        elif kind == "declined":
+            self.statusBar().showMessage(f"{target} declined your friend request", 6000)
+        asyncio.ensure_future(self.session.list_contacts())
+
     def _handle_contact_added(self, contact, status):
         self.contacts[contact["id"]] = {
-            "bio": contact.get("bio", ""),
+            "bio": "",
             "avatar_id": contact.get("avatar_id", "default"),
+            "avatar_version": int(contact.get("avatar_version") or 0),
             "status": status if isinstance(status, str) else "offline",
         }
         self._refresh_friends_list()
-        self._request_missing_avatars(force=True)
+        self._request_missing_avatars()
 
     def _handle_contact_removed(self, peer_id):
         if peer_id in self.contacts:
@@ -3779,16 +3875,23 @@ class MainWindow(QMainWindow):
         self._request_missing_avatars()
 
     def _request_missing_avatars(self, force: bool = False):
-        """Ask for any contact picture we don't have yet (rate-limited)."""
+        """Ask for a friend's picture only when the server version differs
+        from what we already have (or the picture is missing)."""
         import time as _time
         now = _time.monotonic()
         asked = getattr(self, "_avatar_asked", None)
         if asked is None:
             asked = self._avatar_asked = {}
-        for peer_id in list(self.contacts):
-            if self._peer_picture(peer_id):
+        store = self.session.avatar_store
+        for peer_id, info in list(self.contacts.items()):
+            version = int(info.get("avatar_version") or 0)
+            if version <= 0:
                 continue
-            if not force and now - asked.get(peer_id, 0.0) < 300:
+            entry = store.peer(peer_id)
+            if (entry and int(entry.get("version") or 0) == version
+                    and self._peer_picture(peer_id)):
+                continue
+            if not force and now - asked.get(peer_id, 0.0) < 10:
                 continue
             asked[peer_id] = now
             asyncio.ensure_future(self.session.request_avatar(peer_id))
@@ -3828,8 +3931,9 @@ class MainWindow(QMainWindow):
                 else:
                     status = "offline"
             fresh[uid] = {
-                "bio": c.get("bio", ""),
+                "bio": "",
                 "avatar_id": c.get("avatar_id", "default"),
+                "avatar_version": int(c.get("avatar_version") or 0),
                 "status": status,
             }
         self.contacts = fresh
@@ -3985,6 +4089,10 @@ class MainWindow(QMainWindow):
     def _handle_avatar(self, user_id, path):
         if user_id == self.session.user_id:
             apply_avatar(self.my_avatar_lbl, self.session.user_id, size=44, picture_path=path)
+            try:
+                self.backup.request_sync()
+            except Exception:
+                pass
         if user_id == self.active_peer:
             self._update_peer_header()
             self._rebuild_message_view()
@@ -3999,9 +4107,30 @@ class MainWindow(QMainWindow):
                 self.messages_layout.count() - 1, SystemNote(text)
             )
 
+    NOT_FRIEND_MSG = ("Oh! Looks Like This User Hasnt Accepted Your Friend Request! "
+                      "Wait Until The Persons Profile Isnt Grayed Out")
+
+    def _is_friend(self, peer_id) -> bool:
+        return bool(peer_id) and peer_id in self.contacts
+
+    def _refuse_not_friend(self, peer_id) -> bool:
+        if self._is_friend(peer_id):
+            return False
+        note = self.NOT_FRIEND_MSG
+        if peer_id:
+            self.chat_history.setdefault(peer_id, [])
+            self._add_system_note(peer_id, note)
+        if self.active_peer == peer_id:
+            self.messages_scroll.verticalScrollBar().setValue(
+                self.messages_scroll.verticalScrollBar().maximum())
+        QMessageBox.information(self, "Not friends yet", note)
+        return True
+
     def _send_message(self):
         text = self.composer_input.text().strip()
         if not text or not self.active_peer:
+            return
+        if self._refuse_not_friend(self.active_peer):
             return
         self.composer_input.clear()
         asyncio.ensure_future(self._send_async(self.active_peer, text))
@@ -4090,7 +4219,7 @@ class MainWindow(QMainWindow):
                 self.content_stack.setCurrentWidget(panel)
             return
         panel = SettingsPanel(
-            self.session, self.my_bio_lbl.text(), self.my_avatar_id, self,
+            self.session, "", self.my_avatar_id, self,
             backup=self.backup,
             current_picture=self.session.my_avatar_path(),
             current_status=self.my_status,
@@ -4122,6 +4251,8 @@ class MainWindow(QMainWindow):
     def _open_call(self, video: bool):
         if not self.active_peer:
             QMessageBox.information(self, "No contact selected", "Select a friend to call first.")
+            return
+        if self._refuse_not_friend(self.active_peer):
             return
         if self.call_overlay is not None:
             self.call_overlay.raise_()

@@ -47,6 +47,13 @@ CREATE TABLE IF NOT EXISTS contacts (
     PRIMARY KEY (owner_id, contact_id)
 );
 
+CREATE TABLE IF NOT EXISTS friend_requests (
+    from_id         TEXT NOT NULL,
+    to_id           TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (from_id, to_id)
+);
+
 CREATE TABLE IF NOT EXISTS blocks (
     owner_id        TEXT NOT NULL,
     blocked_id      TEXT NOT NULL,
@@ -82,4 +89,5 @@ CREATE INDEX IF NOT EXISTS idx_queue_recipient ON message_queue(recipient_id, de
 CREATE INDEX IF NOT EXISTS idx_queue_group ON message_queue(group_id, delivered);
 CREATE INDEX IF NOT EXISTS idx_prekeys_device ON one_time_prekeys(device_id, used);
 CREATE INDEX IF NOT EXISTS idx_contacts_owner ON contacts(owner_id);
+CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests(to_id);
 CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);

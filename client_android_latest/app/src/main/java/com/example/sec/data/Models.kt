@@ -2,6 +2,9 @@ package com.example.sec.data
 
 import org.json.JSONObject
 
+const val NOT_FRIEND_MSG =
+    "Oh! Looks Like This User Hasnt Accepted Your Friend Request! Wait Until The Persons Profile Isnt Grayed Out"
+
 data class Contact(
     val userId: String,
     val bio: String = "",
@@ -9,6 +12,8 @@ data class Contact(
     val online: Boolean = false,
     val lastText: String = "",
     val lastTs: Long = 0L,
+    val avatarVersion: Int = 0,
+    val relation: String = "",
 )
 
 data class Message(
@@ -28,8 +33,10 @@ data class LoginResult(
 
 fun JSONObject.toContact(): Contact = Contact(
     userId = optString("user_id"),
-    bio = optString("bio"),
+    bio = "",
     avatarId = optString("avatar_id", "default").ifBlank { "default" },
     online = optBoolean("online", false),
+    avatarVersion = optInt("avatar_version", 0),
+    relation = optString("relation", ""),
 )
 

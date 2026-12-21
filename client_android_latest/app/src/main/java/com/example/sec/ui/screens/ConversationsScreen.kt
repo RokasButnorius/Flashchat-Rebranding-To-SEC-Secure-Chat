@@ -25,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.alpha
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -222,13 +223,36 @@ fun ConversationsScreen(state: AppState) {
                 items(results, key = { "search-${it.userId}" }) { contact ->
                     SearchResultRow(
                         contact = contact,
-                        alreadyAdded = state.contacts.containsKey(contact.userId),
                         imagePath = state.avatarPaths[contact.userId],
                         onOpen = { state.openChat(contact.userId) },
                         onAdd = { state.addContact(contact.userId) },
+                        onAccept = { state.acceptFriendRequest(contact.userId) },
                     )
                 }
                 item { Spacer(Modifier.height(4.dp)) }
+            }
+
+            if (state.incomingRequests.isNotEmpty()) {
+                item { SectionLabel("Friend requests") }
+                items(state.incomingRequests, key = { "req-$it" }) { user ->
+                    FriendRequestRow(
+                        user = user,
+                        onAccept = { state.acceptFriendRequest(user) },
+                        onDecline = { state.declineFriendRequest(user) },
+                    )
+                }
+                item { Spacer(Modifier.height(4.dp)) }
+            }
+
+            if (state.outgoingRequests.isNotEmpty()) {
+                item {
+                    Text(
+                        "Waiting for: " + state.outgoingRequests.joinToString(", "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkDim,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
             }
 
             item { SectionLabel("Chats") }
@@ -304,40 +328,58 @@ private fun ContactRow(contact: Contact, imagePath: String?, onClick: () -> Unit
 @Composable
 private fun SearchResultRow(
     contact: Contact,
-    alreadyAdded: Boolean,
     imagePath: String?,
     onOpen: () -> Unit,
     onAdd: () -> Unit,
+    onAccept: () -> Unit,
 ) {
+    val relation = contact.relation.ifBlank { "none" }
+    val friend = relation == "friends"
     NeoCard(
         shape = RoundedCornerShape(16.dp),
         shadow = 2.dp,
         contentPadding = PaddingValues(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Avatar(contact.userId, contact.avatarId, contact.online, 44.dp, imagePath = imagePath)
+            Avatar(
+                contact.userId,
+                if (friend) contact.avatarId else "default",
+                contact.online,
+                44.dp,
+                modifier = Modifier.alpha(if (friend) 1f else 0.35f),
+                imagePath = if (friend) imagePath else null,
+            )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     contact.userId,
                     style = MaterialTheme.typography.titleMedium,
-                    color = Ink,
+                    color = if (friend) Ink else InkDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (contact.bio.isNotBlank()) {
-                    Text(
-                        contact.bio,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = InkSoft,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    when (relation) {
+                        "friends" -> if (contact.online) "online" else "offline"
+                        "outgoing" -> "Friend request sent"
+                        "incoming" -> "Wants to be friends"
+                        else -> "Not friends yet"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             Spacer(Modifier.width(8.dp))
-            val label = if (alreadyAdded) "Open" else "Add"
-            val fill = if (alreadyAdded) {
+            val label = when (relation) {
+                "friends" -> "Open"
+                "outgoing" -> "Sent"
+                "incoming" -> "Accept"
+                else -> "Add"
+            }
+            val filled = relation == "friends" || relation == "incoming"
+            val fill = if (filled) {
                 Modifier.background(BlueSoft)
             } else {
                 Modifier.background(Brush.horizontalGradient(PrimaryGradient))
@@ -348,19 +390,92 @@ private fun SearchResultRow(
                     .then(fill)
                     .border(
                         1.5.dp,
-                        if (alreadyAdded) BlueDeep else Line,
+                        if (filled) BlueDeep else Line,
                         RoundedCornerShape(50),
                     )
-                    .clickable { if (alreadyAdded) onOpen() else onAdd() }
+                    .clickable(enabled = relation != "outgoing") {
+                        when (relation) {
+                            "friends" -> onOpen()
+                            "incoming" -> onAccept()
+                            "outgoing" -> Unit
+                            else -> onAdd()
+                        }
+                    }
                     .padding(horizontal = 14.dp, vertical = 7.dp),
             ) {
                 Text(
                     label,
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (alreadyAdded) BlueDeep else Color.White,
+                    color = if (filled) BlueDeep else Color.White,
                     fontFamily = AppFont,
                     fontWeight = FontWeight.SemiBold,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FriendRequestRow(
+    user: String,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit,
+) {
+    NeoCard(
+        shape = RoundedCornerShape(16.dp),
+        shadow = 2.dp,
+        contentPadding = PaddingValues(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Avatar(user, "default", size = 44.dp, modifier = Modifier.alpha(0.35f))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    user,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "wants to be friends",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkDim,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(DangerSoft)
+                        .border(1.5.dp, Danger, RoundedCornerShape(50))
+                        .clickable { onDecline() }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        "Decline",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Danger,
+                        fontFamily = AppFont,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(BlueSoft)
+                        .border(1.5.dp, BlueDeep, RoundedCornerShape(50))
+                        .clickable { onAccept() }
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        "Accept",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BlueDeep,
+                        fontFamily = AppFont,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
     }

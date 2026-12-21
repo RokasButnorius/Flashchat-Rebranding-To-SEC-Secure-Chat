@@ -11,7 +11,7 @@ import json
 import ssl
 import websockets
 
-CLIENT_PROTO = 2
+CLIENT_PROTO = 3
 
 
 class RelayClient:
@@ -157,6 +157,12 @@ class RelayClient:
 
     async def remove_contact(self, contact_id: str):
         await self._send(json.dumps({"type": "remove_contact", "contact_id": contact_id}))
+
+    async def accept_friend_request(self, user_id: str):
+        await self._send(json.dumps({"type": "accept_friend_request", "user_id": user_id}))
+
+    async def decline_friend_request(self, user_id: str):
+        await self._send(json.dumps({"type": "decline_friend_request", "user_id": user_id}))
 
     async def block_user(self, user_id: str):
         await self._send(json.dumps({"type": "block_user", "user_id": user_id}))

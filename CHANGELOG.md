@@ -3,6 +3,57 @@
 All notable changes to SEC are recorded here. Versions use the app's own naming
 (`MUO26 V1.0` = Major Update Of 2026, build 1.0).
 
+## MUO26 V1.1.1 - 2026-12-21
+
+Patch update focused on faster sync, friend requests and profile privacy.
+Relay protocol bumped to 3; older builds are asked to update.
+
+### Faster message sync
+- LAN fast path on PC and Android: devices signed in to the same account on
+  the same network discover each other with a small UDP broadcast (account
+  tag only) and exchange their encrypted history envelopes directly over
+  TCP. Everything is sealed with XChaCha20-Poly1305 using a key derived from
+  the account identity key; nonces and timestamps block replays, and only
+  devices holding the account identity key can read or forge the exchange.
+- Dropbox stays as the long-distance backup path. Sync now uses an
+  incremental cursor: one listing call per poll, downloads only changed
+  history files, and uploads only when local history or account data changed.
+- Automatic sync interval fixed at every 10 seconds (interval picker removed);
+  message sent/received trigger, manual "Sync & back up now" and
+  login/start triggers are kept.
+- Android now applies incoming LAN history events while running.
+
+### Friend requests
+- Adding someone now sends a friend request; messaging and calling unlock
+  only after the other person accepts. Incoming requests have Accept and
+  Decline on PC and Android; outgoing ones show "request sent".
+- Before acceptance, messages and calls are refused with:
+  "Oh! Looks Like This User Hasnt Accepted Your Friend Request! Wait Until
+  The Persons Profile Isnt Grayed Out". The relay enforces this
+  (`not_friends`) and does not forward non-friend calls.
+- Removing a friend removes the friendship on both sides.
+
+### Profiles and privacy
+- Profiles and avatars are visible to accepted friends only: search results
+  hide pictures (grey placeholder) until accepted, and the relay refuses
+  avatar downloads for non-friends.
+- The avatar encryption key is derived from the account identity key, so a
+  picture set on one device opens on the account's other devices; avatar
+  changes notify friends and every device of the account.
+- Profiles are re-checked at launch and every 10 seconds, downloading a
+  picture only when the server avatar version changed.
+- Bio field removed from both clients.
+
+### Security
+- Relay protocol v3.
+- Updated security audit report and VirusTotal scans on the site.
+
+### Versions
+- Desktop: MUO26 V1.1.1, installer `SECSetup-1.1.1.exe`, portable
+  `SEC-MUO26-V1.1.1-win64.zip`.
+- Android: versionCode 4, versionName `V1.1.1 (Major Update Of 2026) Code
+  (MUO26-V1.1.1)`, `SEC-MUO26-V1.1.1.apk`.
+
 ## MUO26 V1.1 - 2026-12-20
 
 Major update of 2026: Dropbox backup and two-way sync between devices, call

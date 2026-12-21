@@ -95,8 +95,10 @@ def _norm_contact(contact, online=None):
     contact = contact or {}
     return {
         "user_id": contact.get("user_id") or contact.get("id") or "",
-        "bio": contact.get("bio") or "",
+        "bio": "",
         "avatar_id": contact.get("avatar_id") or "default",
+        "avatar_version": int(contact.get("avatar_version") or 0),
+        "relation": contact.get("relation") or "",
         "online": bool(contact.get("online") if online is None else online),
     }
 
@@ -128,6 +130,10 @@ def _hook(session):
         "contacts", contacts=[_norm_contact(c) for c in contacts])
     session.on_contact_added = lambda contact, online: _emit(
         "contact_added", contact=_norm_contact(contact, online))
+    session.on_friend_requests = lambda incoming, outgoing: _emit(
+        "friend_requests", incoming=list(incoming or []), outgoing=list(outgoing or []))
+    session.on_friend_event = lambda kind, user: _emit(
+        "friend_event", event=kind, user=user or "")
     session.on_search_results = lambda results: _emit(
         "search", results=[_norm_contact(r) for r in results])
     session.on_groups_list = lambda groups: _emit(
@@ -157,10 +163,89 @@ def _hook(session):
     session.on_error = lambda reason: _emit("error", reason=str(reason))
 
 
+_lan_sync = None
+
+
+def _stop_lan():
+    global _lan_sync
+    if _lan_sync is not None:
+        try:
+            _lan_sync.stop()
+        except Exception:
+            pass
+    _lan_sync = None
+
+
+def _lan_get_blob() -> str:
+    path = _history_file()
+    if path is None or not path.exists():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+
+
+def _lan_merge_blob(blob_text: str) -> int:
+    try:
+        res = merge_history(blob_text)
+    except Exception as exc:
+        print(f"[lan] merge failed: {exc}")
+        return 0
+    if not res.get("ok"):
+        return 0
+    added = int(res.get("added") or 0)
+    if added > 0:
+        _emit("lan_history", added=added, json=res.get("json") or "")
+    return added
+
+
+async def _start_lan(session):
+    global _lan_sync
+    _stop_lan()
+    try:
+        from sec.lan_sync import LanSync
+        if session.is_anonymous or not getattr(session, "private_keys", None):
+            return
+        device = str(getattr(session, "device_id", None) or "android")[:8]
+        sync = LanSync(
+            session.user_id,
+            device,
+            session.private_keys["identity_x25519_private"],
+            _lan_get_blob,
+            _lan_merge_blob,
+            log=lambda message: print(f"[lan] {message}"),
+        )
+        await sync.start()
+        _lan_sync = sync
+    except Exception as exc:
+        print(f"[lan] sync unavailable: {exc}")
+
+
+async def _lan_sync_now():
+    if _lan_sync is None:
+        return {"ok": True, "added": 0, "error": None}
+    try:
+        added = await _lan_sync.sync_now()
+        return {"ok": True, "added": int(added or 0), "error": None}
+    except Exception as exc:
+        return {"ok": False, "added": 0, "error": _error_text(exc)}
+
+
+def lan_sync_now() -> dict:
+    if _session is None:
+        return {"ok": False, "added": 0, "error": "not signed in"}
+    try:
+        return _call(_lan_sync_now(), timeout=8)
+    except Exception as exc:
+        return {"ok": False, "added": 0, "error": _error_text(exc)}
+
+
 async def _close_current():
     global _session
     old = _session
     _session = None
+    _stop_lan()
     if old is not None and getattr(old, "relay", None) is not None:
         try:
             await old.relay.close()
@@ -182,11 +267,13 @@ async def _after_connect(session):
         _emit("avatar", user=session.user_id, path=mine)
     for group_id, path in session.cached_group_avatars().items():
         _emit("group_avatar", group=group_id, path=path)
-    for peer in session.avatar_store.peer_ids():
-        try:
-            await session.request_avatar(peer)
-        except Exception:
-            pass
+    await _start_lan(session)
+    for peer in list(session._friend_ids):
+        if session.avatar_store.peer(peer):
+            try:
+                await session.request_avatar(peer)
+            except Exception:
+                pass
 
 
 # --------------------------------------------------------------------------
@@ -194,7 +281,7 @@ async def _after_connect(session):
 # --------------------------------------------------------------------------
 
 def version():
-    return "MUO26 V1.1"
+    return "MUO26 V1.1.1"
 
 
 def configure(data_dir: str) -> dict:
@@ -458,6 +545,14 @@ def add_contact(contact_id: str) -> dict:
     return _fire(lambda s: s.add_contact(contact_id))
 
 
+def accept_friend_request(user_id: str) -> dict:
+    return _fire(lambda s: s.accept_friend_request(user_id))
+
+
+def decline_friend_request(user_id: str) -> dict:
+    return _fire(lambda s: s.decline_friend_request(user_id))
+
+
 def remove_contact(contact_id: str) -> dict:
     return _fire(lambda s: s.relay.remove_contact(contact_id))
 
@@ -467,7 +562,7 @@ def list_contacts() -> dict:
 
 
 def update_profile(bio=None, avatar_id=None) -> dict:
-    return _fire(lambda s: s.update_profile(bio=bio, avatar_id=avatar_id))
+    return _fire(lambda s: s.update_profile(bio=None, avatar_id=avatar_id))
 
 
 def create_group(name: str) -> dict:

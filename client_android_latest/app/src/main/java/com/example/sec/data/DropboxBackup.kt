@@ -281,6 +281,54 @@ object DropboxBackup {
         return out
     }
 
+    fun savedCursor(context: Context): String? {
+        val value = prefs(context).getString("cursor", "") ?: ""
+        return value.ifBlank { null }
+    }
+
+    fun saveCursor(context: Context, cursor: String) {
+        prefs(context).edit().putString("cursor", cursor).apply()
+    }
+
+    fun resetCursor(context: Context) {
+        prefs(context).edit().remove("cursor").apply()
+    }
+
+    /** Incremental listing: one API call per poll once a cursor exists. */
+    fun pollChanges(context: Context, cursor: String?): Pair<List<JSONObject>, String> {
+        var result = if (cursor.isNullOrBlank()) {
+            rpc(context, "files/list_folder", "{\"path\":\"\",\"recursive\":false}")
+        } else {
+            rpc(context, "files/list_folder/continue", JSONObject().put("cursor", cursor).toString())
+        }
+        val out = ArrayList<JSONObject>()
+        var next = cursor ?: ""
+        while (true) {
+            val entries = result.optJSONArray("entries") ?: JSONArray()
+            for (i in 0 until entries.length()) {
+                entries.optJSONObject(i)?.let { out.add(it) }
+            }
+            next = result.optString("cursor", next)
+            if (!result.optBoolean("has_more", false)) break
+            if (next.isBlank()) break
+            result = rpc(
+                context, "files/list_folder/continue",
+                JSONObject().put("cursor", next).toString(),
+            )
+        }
+        return out to next
+    }
+
+    fun downloadOne(context: Context, name: String): String? {
+        val (code, body) = content(
+            context, "files/download",
+            JSONObject().put("path", "/" + name.trimStart('/')), null,
+        )
+        if (code == 409) return null
+        if (code >= 400) throw RuntimeException("Dropbox download failed ($code): ${body.take(160)}")
+        return body
+    }
+
     fun upload(context: Context, name: String, text: String) {
         val arg = JSONObject()
             .put("path", "/" + name.trimStart('/'))

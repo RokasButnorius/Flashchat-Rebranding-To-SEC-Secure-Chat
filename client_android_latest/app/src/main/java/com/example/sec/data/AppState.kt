@@ -237,6 +237,17 @@ class AppState(
 
     private var backupTicker: Job? = null
     private var syncSoonJob: Job? = null
+    private var profileTicker: Job? = null
+
+    var incomingRequests by mutableStateOf(listOf<String>())
+        private set
+    var outgoingRequests by mutableStateOf(listOf<String>())
+        private set
+
+    private var dropboxCursor: String? = null
+    private val seenHistoryRevs = HashMap<String, String>()
+    private var lastHistoryHash: String = ""
+    private var lastAccountHash: String = ""
 
     private val syncDeviceId: String
         get() {
@@ -251,6 +262,9 @@ class AppState(
         backupProfile = BackupProfile.load(appContext)
         dropboxConnected = DropboxBackup.isLinked(appContext)
         dropboxEmail = DropboxBackup.email(appContext)
+        dropboxCursor = DropboxBackup.savedCursor(appContext)
+        lastHistoryHash = prefs.getString("last_history_hash", "") ?: ""
+        lastAccountHash = prefs.getString("last_account_hash", "") ?: ""
     }
 
     fun createBackupProfile(name: String) {
@@ -291,9 +305,28 @@ class AppState(
             backupTicker = null
             syncSoonJob?.cancel()
             syncSoonJob = null
+            profileTicker?.cancel()
+            profileTicker = null
         } else if (dropboxConnected) {
             restartBackupTicker()
             requestSyncSoon()
+            startProfileTicker()
+        } else {
+            startProfileTicker()
+        }
+    }
+
+    private fun startProfileTicker() {
+        profileTicker?.cancel()
+        profileTicker = scope.launch {
+            while (true) {
+                if (connected && !anonymous && userId.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { Engine.listContacts() }
+                    }
+                }
+                delay(10_000)
+            }
         }
     }
 
@@ -314,13 +347,13 @@ class AppState(
         backupTicker = null
         val profile = backupProfile ?: return
         if (!profile.enabled || !dropboxConnected || anonymous || !connected) return
-        val intervalMs = max(1, profile.intervalMinutes) * 60_000L
         backupTicker = scope.launch {
             while (true) {
-                delay(intervalMs)
+                // Fixed 10 second sync; not user configurable.
+                delay(10_000)
                 if (!dropboxConnected || anonymous || !connected) break
                 if (backupProfile?.enabled != true) break
-                syncNow(silent = true)
+                runCloudBackup(silent = true)
             }
         }
     }
@@ -351,6 +384,12 @@ class AppState(
                 dropboxEmail = mail
                 dropboxStatus = if (mail.isNotBlank()) "Connected as $mail" else "Connected"
                 ensureBackupProfile(enabled = true)
+                dropboxCursor = null
+                DropboxBackup.resetCursor(appContext)
+                seenHistoryRevs.clear()
+                lastHistoryHash = ""
+                lastAccountHash = ""
+                prefs.edit().remove("last_history_hash").remove("last_account_hash").apply()
                 restartBackupTicker()
                 requestSyncSoon()
                 notify("Dropbox connected")
@@ -368,6 +407,11 @@ class AppState(
         dropboxStatus = "Disconnected"
         backupTicker?.cancel()
         backupTicker = null
+        dropboxCursor = null
+        seenHistoryRevs.clear()
+        lastHistoryHash = ""
+        lastAccountHash = ""
+        prefs.edit().remove("last_history_hash").remove("last_account_hash").apply()
         backupProfile?.let { p ->
             val updated = p.copy(enabled = false)
             BackupProfile.save(appContext, updated)
@@ -433,6 +477,11 @@ class AppState(
         runCloudBackup(silent = false)
     }
 
+    private fun sha256Hex(text: String): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return md.digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
     private fun runCloudBackup(silent: Boolean) {
         if (anonymous) {
             if (!silent) notify("Anonymous mode has nothing to back up")
@@ -444,36 +493,79 @@ class AppState(
         }
         if (dropboxBusy) return
         dropboxBusy = true
-        if (!silent) dropboxStatus = "Syncing with Dropbox..."
+        if (!silent) dropboxStatus = "Syncing..."
+        var lanCount = 0
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    // 1) Fast path: encrypted direct exchange with devices of
+                    // this account on the same network.
+                    val lanAdded = runCatching { Engine.lanSyncNow() }.getOrDefault(0)
+                    lanCount = lanAdded
+                    if (lanAdded > 0) {
+                        val mergedJson = Engine.loadHistory()
+                        if (!mergedJson.isNullOrBlank()) {
+                            withContext(Dispatchers.Main) { hydrateHistory(mergedJson) }
+                        }
+                    }
                     val safe = cloudSafe(userId)
                     val prefix = "sec-history-$safe-"
                     val ownName = prefix + syncDeviceId + ".json"
-                    val others = DropboxBackup.downloadAll(appContext, prefix).filter { it.first != ownName }
+                    // 2) Incremental Dropbox poll: one list call, only changed
+                    // history files are downloaded.
+                    val polled = DropboxBackup.pollChanges(appContext, dropboxCursor)
+                    val entries = polled.first
+                    val newCursor = polled.second
                     var mergedDevices = 0
                     var unreadable = 0
-                    for ((_, blob) in others) {
-                        val r = Engine.mergeHistory(blob)
-                        if (r.isSuccess) mergedDevices++ else unreadable++
-                    }
                     var newMessages = 0
-                    if (others.isNotEmpty()) {
-                        val mergedJson = Engine.loadHistory()
-                        if (!mergedJson.isNullOrBlank()) {
-                            val before = chats.values.sumOf { it.size }
-                            withContext(Dispatchers.Main) { hydrateHistory(mergedJson) }
-                            newMessages = max(0, chats.values.sumOf { it.size } - before)
+                    for (entry in entries) {
+                        val name = entry.optString("name")
+                        if (!name.startsWith(prefix) || name == ownName) continue
+                        if (entry.optString(".tag") == "deleted") {
+                            seenHistoryRevs.remove(name)
+                            continue
                         }
+                        val rev = entry.optString("rev").ifBlank { entry.optString("content_hash") }
+                        if (seenHistoryRevs[name] == rev) continue
+                        val blob = DropboxBackup.downloadOne(appContext, name) ?: continue
+                        seenHistoryRevs[name] = rev
+                        val r = Engine.mergeHistory(blob)
+                        if (r.isSuccess) {
+                            mergedDevices++
+                            val mergedJson = Engine.loadHistory()
+                            if (!mergedJson.isNullOrBlank()) {
+                                val before = chats.values.sumOf { it.size }
+                                withContext(Dispatchers.Main) { hydrateHistory(mergedJson) }
+                                newMessages += max(0, chats.values.sumOf { it.size } - before)
+                            }
+                        } else {
+                            unreadable++
+                        }
+                    }
+                    if (newCursor.isNotBlank()) {
+                        dropboxCursor = newCursor
+                        DropboxBackup.saveCursor(appContext, newCursor)
                     }
                     val historyJson = withContext(Dispatchers.Main) { chatsJson() }
                     Engine.saveHistory(historyJson)
                     val blob = Engine.historyBlob()
-                    if (!blob.isNullOrBlank()) DropboxBackup.upload(appContext, ownName, blob)
+                    if (!blob.isNullOrBlank()) {
+                        val h = sha256Hex(blob)
+                        if (h != lastHistoryHash) {
+                            DropboxBackup.upload(appContext, ownName, blob)
+                            lastHistoryHash = h
+                            prefs.edit().putString("last_history_hash", h).apply()
+                        }
+                    }
                     val account = Engine.exportData()
                         ?: throw RuntimeException("could not build the account backup")
-                    DropboxBackup.upload(appContext, "sec-account-$safe.json", account)
+                    val ah = sha256Hex(account)
+                    if (ah != lastAccountHash) {
+                        DropboxBackup.upload(appContext, "sec-account-$safe.json", account)
+                        lastAccountHash = ah
+                        prefs.edit().putString("last_account_hash", ah).apply()
+                    }
                     Triple(mergedDevices, unreadable, newMessages)
                 }
             }
@@ -493,6 +585,8 @@ class AppState(
                         "Up to date with $devices other device${if (devices == 1) "" else "s"}"
                     unreadable > 0 ->
                         "Couldn't read history from $unreadable device${if (unreadable == 1) "" else "s"}"
+                    lanCount > 0 ->
+                        "Synced from a device on your network"
                     else -> "Up to date"
                 }
                 dropboxStatus = "$syncPart · backed up at $clock"
@@ -867,6 +961,11 @@ class AppState(
         val peer = peerId ?: return
         val body = text.trim()
         if (body.isEmpty()) return
+        if (!isFriend(peer)) {
+            addMessage(peer, NOT_FRIEND_MSG, mine = false, ts = System.currentTimeMillis(), system = true)
+            notify(NOT_FRIEND_MSG)
+            return
+        }
         scope.launch {
             val result = withContext(Dispatchers.IO) { Engine.sendMessage(peer, body) }
             if (result.isFailure) {
@@ -914,8 +1013,23 @@ class AppState(
             if (result.isFailure) {
                 notify(friendly(result.exceptionOrNull()?.message))
             } else {
-                notify("Added $id")
+                notify("Friend request sent to $id")
             }
+        }
+    }
+
+    fun acceptFriendRequest(id: String) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { Engine.acceptFriendRequest(id) }
+            if (result.isFailure) notify("Could not accept the friend request")
+            else notify("You and $id are now friends")
+        }
+    }
+
+    fun declineFriendRequest(id: String) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { Engine.declineFriendRequest(id) }
+            if (result.isFailure) notify("Could not decline the friend request")
         }
     }
 
@@ -1012,6 +1126,14 @@ class AppState(
                     contacts[user]?.let { contacts[user] = it.copy(online = online) }
                 }
 
+                "avatar" -> {
+                    val user = event.optString("user")
+                    val path = event.optString("path")
+                    if (user.isNotBlank()) {
+                        if (path.isBlank()) avatarPaths.remove(user) else avatarPaths[user] = path
+                    }
+                }
+
                 "contacts" -> {
                     val incoming0 = event.optJSONArray("contacts")
                     if (incoming0 == null || incoming0.length() == 0) {
@@ -1047,6 +1169,41 @@ class AppState(
                     if (id.isNotBlank()) dropContact(id)
                 }
 
+                "friend_requests" -> {
+                    val inc = event.optJSONArray("incoming")
+                    val out = event.optJSONArray("outgoing")
+                    incomingRequests = (0 until (inc?.length() ?: 0))
+                        .mapNotNull { inc?.optString(it)?.takeIf { s -> s.isNotBlank() } }
+                    outgoingRequests = (0 until (out?.length() ?: 0))
+                        .mapNotNull { out?.optString(it)?.takeIf { s -> s.isNotBlank() } }
+                }
+
+                "friend_event" -> {
+                    val kind = event.optString("event")
+                    val who = event.optString("user")
+                    when (kind) {
+                        "request" -> {
+                            notify("$who wants to be friends")
+                            showBanner("$who sent you a friend request", "info", 12)
+                        }
+                        "accepted" -> {
+                            notify("$who accepted your friend request")
+                            showBanner("$who accepted your friend request", "success", 12)
+                        }
+                        "declined" -> notify("$who declined your friend request")
+                    }
+                    scope.launch {
+                        withContext(Dispatchers.IO) { runCatching { Engine.listContacts() } }
+                    }
+                }
+
+                "lan_history" -> {
+                    val json = event.optString("json")
+                    val added = event.optInt("added", 0)
+                    if (json.isNotBlank()) hydrateHistory(json)
+                    if (added > 0) notify("Synced $added new message${if (added == 1) "" else "s"} from your device")
+                }
+
                 "search" -> {
                     val array = event.optJSONArray("results") ?: JSONArray()
                     searchResults = (0 until array.length()).mapNotNull {
@@ -1062,7 +1219,10 @@ class AppState(
                     }
                 }
 
-                "error" -> notify(friendly(event.optString("reason")))
+                "error" -> {
+                    val message = event.optString("message")
+                    notify(if (message.isNotBlank()) message else friendly(event.optString("reason")))
+                }
 
                 "live_notice" -> showBanner(
                     event.optString("message"),

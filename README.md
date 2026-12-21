@@ -4,7 +4,7 @@
 
 **End-to-end encrypted messaging and calling for Windows and Android.**
 
-Project started 2026-06 · Current release **MUO26 V1.1** (Major Update Of 2026)
+Project started 2026-06 · Current release **MUO26 V1.1.1** (Major Update Of 2026)
 Made by [Rokas Butnorius](https://github.com/RokasButnorius)
 
 Desktop and mobile clients talk to a **dumb relay**: it stores ciphertext and the
@@ -24,9 +24,9 @@ Everything is on the website: **https://flashchat.store**
 
 | Platform | Build | Notes |
 |----------|-------|-------|
-| **Windows** | Installer (`SECSetup-1.1.exe`) | Per-user install, shortcuts, uninstaller. No admin needed. |
-| **Windows** | Portable (`SEC-MUO26-V1.1-win64.zip`) | Unpack and run `Sec.exe`. |
-| **Android** | `SEC-MUO26-V1.1.apk` | Android 9+, arm64 and x86_64. |
+| **Windows** | Installer (`SECSetup-1.1.1.exe`) | Per-user install, shortcuts, uninstaller. No admin needed. |
+| **Windows** | Portable (`SEC-MUO26-V1.1.1-win64.zip`) | Unpack and run `Sec.exe`. |
+| **Android** | `SEC-MUO26-V1.1.1.apk` | Android 9+, arm64 and x86_64. |
 
 The website also lists every previous build, so older versions stay downloadable.
 
@@ -48,6 +48,12 @@ The website also lists every previous build, so older versions stay downloadable
   or your own Dropbox app folder; two-way history sync between PC and phone
   (on login/start, after messages, on demand and on the timer); restore from
   Dropbox right on the sign-in screen for a new device
+- **Friend requests and private profiles** - adding someone sends a request
+  that must be accepted before messaging or calling; profiles and pictures
+  are only visible to accepted friends
+- **Fast encrypted LAN sync** - same-account devices on the same network
+  exchange history directly (account-key sealed), with Dropbox as the
+  long-distance backup and a fixed 10 second background check
 - **Adaptive screen sharing and calls** - H.264 hardware encoding and
   bitrate/fps/resolution tuning from live connection stats, with a weak/bad
   Wi-Fi badge on the phone and a connection badge on the PC
@@ -144,6 +150,12 @@ shared/                 Protocol notes and shared assets
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md). Latest:
+
+### MUO26 V1.1.1 - 2026-12-21
+- Friend requests (accept/decline) required before messaging or calling; profiles and photos visible to accepted friends only
+- Encrypted LAN sync between same-account devices on the same network; Dropbox cursor polling and change-only uploads
+- Fixed 10 second automatic sync; bio removed; profile picture key synced across devices
+- Relay protocol v3
 
 ### MUO26 V1.1 - 2026-12-20
 - Dropbox encrypted backup, two-way history sync and login-screen restore on PC and Android

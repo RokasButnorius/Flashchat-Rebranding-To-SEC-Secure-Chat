@@ -224,6 +224,11 @@ class GuiSession:
         self.on_group_left = None      # called with group_id
         self.on_group_member_left = None  # called with (group_id, user_id)
         self.on_contact_removed = None    # called with user id
+        self.on_friend_requests = None    # called with (incoming, outgoing)
+        self.on_friend_event = None       # called with (kind, user_id)
+        self._friend_ids: set[str] = set()
+        self._avatar_key_b64: str | None = None
+        self._legacy_avatar_key_b64: str | None = None
 
     # ---------- identity ----------
 
@@ -322,6 +327,10 @@ class GuiSession:
             return
         try:
             self.avatar_store.unlock(sw.unb64(self.private_keys["identity_x25519_private"]))
+            self._avatar_key_b64 = sw.b64(sw.hkdf(
+                sw.unb64(self.private_keys["identity_x25519_private"]),
+                b"sec-avatar", b"avatar-v1", 32,
+            ))
         except Exception as exc:
             print(f"[session] avatar store unavailable: {exc}")
 
@@ -414,8 +423,37 @@ class GuiSession:
 
         @self.relay.on("contacts_list")
         async def _(msg):
+            contacts = msg.get("contacts") or []
+            old_friends = set(self._friend_ids)
+            self._friend_ids = {
+                c.get("id") for c in contacts if isinstance(c, dict) and c.get("id")
+            }
             if self.on_contacts_list:
-                self.on_contacts_list(msg["contacts"])
+                self.on_contacts_list(contacts)
+            if self.on_friend_requests:
+                self.on_friend_requests(
+                    list(msg.get("incoming_requests") or []),
+                    list(msg.get("outgoing_requests") or []),
+                )
+            me = msg.get("me")
+            if isinstance(me, dict):
+                self._apply_self_profile(me)
+            for new_friend in self._friend_ids - old_friends:
+                asyncio.ensure_future(self._share_avatar_key(new_friend))
+            # Only accepted friends' pictures are checked, and only when the
+            # server reports a version different from the cached one.
+            for c in contacts:
+                if not isinstance(c, dict):
+                    continue
+                uid = c.get("id")
+                ver = int(c.get("avatar_version") or 0)
+                if not uid or ver <= 0:
+                    continue
+                entry = self.avatar_store.peer(uid)
+                if (entry and int(entry.get("version") or 0) == ver
+                        and self.avatar_store.picture_path(uid)):
+                    continue
+                asyncio.ensure_future(self.request_avatar(uid))
 
         @self.relay.on("contact_added")
         async def _(msg):
@@ -425,9 +463,45 @@ class GuiSession:
         @self.relay.on("contact_removed")
         async def _(msg):
             contact_id = msg.get("contact_id") or ""
-            print(f"[session] contact removed: {contact_id}")
+            self._friend_ids.discard(contact_id)
+            if self.avatar_store.peer(contact_id):
+                self.avatar_store.clear_peer(contact_id)
+                self.avatar_store.clear_picture(contact_id)
+                self.avatar_store.save()
+                if self.on_avatar:
+                    self.on_avatar(contact_id, None)
             if self.on_contact_removed:
                 self.on_contact_removed(contact_id)
+
+        async def _friend_event(kind, msg):
+            if self.on_friend_event:
+                target = (msg.get("user_id") or msg.get("from_user")
+                          or msg.get("to_user") or "")
+                self.on_friend_event(kind, target)
+
+        @self.relay.on("friend_request")
+        async def _(msg):
+            await _friend_event("request", msg)
+
+        @self.relay.on("friend_request_sent")
+        async def _(msg):
+            await _friend_event("sent", msg)
+
+        @self.relay.on("friend_request_accepted")
+        async def _(msg):
+            await _friend_event("accepted", msg)
+
+        @self.relay.on("friend_request_declined")
+        async def _(msg):
+            await _friend_event("declined", msg)
+
+        @self.relay.on("friend_request_result")
+        async def _(msg):
+            await _friend_event("refresh", msg)
+
+        @self.relay.on("profile_refresh")
+        async def _(msg):
+            await _friend_event("refresh", msg)
 
         @self.relay.on("group_created")
         async def _(msg):
@@ -567,7 +641,7 @@ class GuiSession:
                 if fut is not None and not fut.done():
                     fut.set_exception(RuntimeError(reason))
             if self.on_error:
-                self.on_error(reason)
+                self.on_error(msg.get("message") or reason)
 
         await self.relay.connect(is_anonymous=self.is_anonymous)
 
@@ -767,11 +841,17 @@ class GuiSession:
     async def add_contact(self, contact_id: str):
         await self.relay.add_contact(contact_id)
 
+    async def accept_friend_request(self, user_id: str):
+        await self.relay.accept_friend_request(user_id)
+
+    async def decline_friend_request(self, user_id: str):
+        await self.relay.decline_friend_request(user_id)
+
     async def list_contacts(self):
         await self.relay.list_contacts()
 
     async def update_profile(self, bio: str = None, avatar_id: str = None):
-        await self.relay.update_profile(bio=bio, avatar_id=avatar_id)
+        await self.relay.update_profile(bio=None, avatar_id=avatar_id)
 
     async def create_group(self, name: str):
         await self.relay.create_group(name)
@@ -800,7 +880,9 @@ class GuiSession:
         if not self.avatar_store.unlocked:
             raise RuntimeError("avatar storage is locked; sign in again")
 
-        key = secrets.token_bytes(32)
+        if not self._avatar_key_b64:
+            raise RuntimeError("avatar key is not ready; sign in again")
+        key = sw.unb64(self._avatar_key_b64)
         blob = sw.aead_encrypt(key, image_bytes, aad=self.user_id.encode("utf-8"))
 
         loop = asyncio.get_event_loop()
@@ -810,9 +892,10 @@ class GuiSession:
         if version <= 0:
             raise RuntimeError("the server rejected the picture")
 
-        self.avatar_store.set_mine(sw.b64(key), version)
+        self.avatar_store.set_mine(self._avatar_key_b64, version)
         self.avatar_store.store_picture(image_bytes)
         self.avatar_store.save()
+        self._legacy_avatar_key_b64 = None
         if self.on_avatar:
             self.on_avatar(self.user_id, str(self.avatar_store.cache_path()))
         await self._broadcast_avatar_key()
@@ -840,25 +923,53 @@ class GuiSession:
         return found
 
     async def request_avatar(self, peer_user_id: str):
-        if self.relay is None or not self.avatar_store.peer(peer_user_id):
+        if self.relay is None or not self.avatar_store.unlocked:
+            return
+        if peer_user_id == self.user_id:
+            if not self.avatar_store.mine() and not self._avatar_key_b64:
+                return
+        elif peer_user_id not in self._friend_ids or not self.avatar_store.peer(peer_user_id):
             return
         await self.relay.fetch_avatar(peer_user_id)
+
+    def _apply_self_profile(self, me: dict):
+        if not self.avatar_store.unlocked or not self._avatar_key_b64:
+            return
+        version = int(me.get("avatar_version") or 0)
+        mine = self.avatar_store.mine() or {}
+        mine_version = int(mine.get("version") or 0)
+        old_key = mine.get("key")
+        if version <= 0:
+            if mine or self.avatar_store.picture_path():
+                self.avatar_store.set_mine(self._avatar_key_b64, 0)
+                self.avatar_store.clear_picture()
+                self.avatar_store.save()
+                if self.on_avatar:
+                    self.on_avatar(self.user_id, None)
+            return
+        key_changed = bool(old_key and old_key != self._avatar_key_b64)
+        if key_changed:
+            self._legacy_avatar_key_b64 = old_key
+        if (key_changed or mine_version != version
+                or not self.avatar_store.picture_path()):
+            self.avatar_store.set_mine(self._avatar_key_b64, version)
+            self.avatar_store.save()
+            asyncio.ensure_future(self.request_avatar(self.user_id))
 
     async def _share_avatar_key(self, peer_user_id: str):
         if self.relay is None or not self.avatar_store.unlocked:
             return
         mine = self.avatar_store.mine()
-        payload = {
-            "k": mine["key"] if mine else None,
-            "v": mine["version"] if mine else 0,
-        }
+        version = int(mine.get("version") or 0) if mine else 0
+        key = self._avatar_key_b64 if version > 0 else None
+        payload = {"k": key, "v": version}
         try:
             await self._send_control(peer_user_id, AVATAR_CTRL_PREFIX + json.dumps(payload))
         except Exception as e:
             print(f"[session] couldn't share avatar key with {peer_user_id}: {e}")
 
     async def _broadcast_avatar_key(self):
-        for peer in list(self.sessions):
+        for peer in list(self._friend_ids):
             await self._share_avatar_key(peer)
 
     async def _send_control(self, peer_user_id: str, text: str):
@@ -889,9 +1000,51 @@ class GuiSession:
 
     async def _handle_avatar_blob(self, msg: dict):
         peer_id = msg.get("user_id")
-        if not peer_id:
+        if not peer_id or msg.get("denied"):
             return
         version = int(msg.get("version") or 0)
+        if peer_id == self.user_id:
+            if version <= 0:
+                self.avatar_store.set_mine(self._avatar_key_b64, 0)
+                self.avatar_store.clear_picture()
+                self.avatar_store.save()
+                if self.on_avatar:
+                    self.on_avatar(peer_id, None)
+                return
+            blob_b64 = msg.get("blob")
+            if not blob_b64:
+                return
+            candidates = []
+            mine = self.avatar_store.mine() or {}
+            if mine.get("key"):
+                candidates.append(("current", mine["key"]))
+            if self._avatar_key_b64 and self._avatar_key_b64 not in [k for _, k in candidates]:
+                candidates.append(("current", self._avatar_key_b64))
+            if self._legacy_avatar_key_b64 and self._legacy_avatar_key_b64 not in [k for _, k in candidates]:
+                candidates.append(("legacy", self._legacy_avatar_key_b64))
+            data = None
+            used_legacy = False
+            for label, key_b64 in candidates:
+                try:
+                    data = sw.aead_decrypt(
+                        sw.unb64(key_b64), sw.unb64(blob_b64), aad=peer_id.encode("utf-8")
+                    )
+                    used_legacy = label == "legacy"
+                    break
+                except CryptoError:
+                    continue
+            if data is None:
+                return
+            self.avatar_store.set_mine(self._avatar_key_b64 or mine.get("key"), version)
+            self.avatar_store.save()
+            path = self.avatar_store.store_picture(data)
+            if self.on_avatar:
+                self.on_avatar(peer_id, str(path))
+            if used_legacy:
+                asyncio.ensure_future(self.set_my_avatar(data))
+            return
+        if peer_id not in self._friend_ids:
+            return
         if version <= 0:
             self.avatar_store.clear_peer(peer_id)
             self.avatar_store.clear_picture(peer_id)
@@ -901,8 +1054,8 @@ class GuiSession:
             return
         entry = self.avatar_store.peer(peer_id)
         blob_b64 = msg.get("blob")
-        if not entry or not blob_b64 or int(entry.get("version") or 0) != version:
-            return  # key for this version hasn't arrived yet
+        if not entry or not blob_b64:
+            return
         try:
             data = sw.aead_decrypt(
                 sw.unb64(entry["key"]), sw.unb64(blob_b64), aad=peer_id.encode("utf-8")
@@ -910,6 +1063,8 @@ class GuiSession:
         except CryptoError:
             print(f"[session] avatar blob for {peer_id} failed to decrypt (stale key)")
             return
+        self.avatar_store.set_peer(peer_id, entry["key"], version)
+        self.avatar_store.save()
         path = self.avatar_store.store_picture(data, peer_id)
         if self.on_avatar:
             self.on_avatar(peer_id, str(path))
@@ -919,6 +1074,26 @@ class GuiSession:
         if not user_id:
             return
         version = int(msg.get("version") or 0)
+        if user_id == self.user_id:
+            if not self._avatar_key_b64:
+                return
+            if version <= 0:
+                self.avatar_store.set_mine(self._avatar_key_b64, 0)
+                self.avatar_store.clear_picture()
+                self.avatar_store.save()
+                if self.on_avatar:
+                    self.on_avatar(user_id, None)
+                return
+            mine = self.avatar_store.mine() or {}
+            if int(mine.get("version") or 0) != version or not self.avatar_store.picture_path():
+                if mine.get("key") and mine.get("key") != self._avatar_key_b64:
+                    self._legacy_avatar_key_b64 = mine.get("key")
+                self.avatar_store.set_mine(self._avatar_key_b64, version)
+                self.avatar_store.save()
+                await self.request_avatar(user_id)
+            return
+        if user_id not in self._friend_ids:
+            return
         if version <= 0:
             self.avatar_store.clear_peer(user_id)
             self.avatar_store.clear_picture(user_id)
@@ -926,8 +1101,7 @@ class GuiSession:
             if self.on_avatar:
                 self.on_avatar(user_id, None)
             return
-        entry = self.avatar_store.peer(user_id)
-        if entry and int(entry.get("version") or 0) == version:
+        if self.avatar_store.peer(user_id):
             await self.request_avatar(user_id)
 
     # ---------- group picture ----------

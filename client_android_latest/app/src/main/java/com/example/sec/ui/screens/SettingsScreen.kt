@@ -334,25 +334,6 @@ fun SettingsScreen(state: AppState) {
                     }
                 }
 
-                Spacer(Modifier.height(16.dp))
-                Text("Bio", style = MaterialTheme.typography.labelMedium, color = InkSoft)
-                Spacer(Modifier.height(6.dp))
-                SecTextField(
-                    value = state.bio,
-                    onValueChange = { state.updateBio(it) },
-                    placeholder = "Say something about you",
-                    enabled = !state.anonymous,
-                )
-
-                Spacer(Modifier.height(14.dp))
-                if (!state.anonymous) {
-                    Spacer(Modifier.height(16.dp))
-                    GradientButton(
-                        text = if (state.myBioSaved) "Saved" else "Save profile",
-                        onClick = { state.saveProfile() },
-                        height = 48.dp,
-                    )
-                }
             }
 
             // ---- backup -------------------------------------------
@@ -408,18 +389,12 @@ fun SettingsScreen(state: AppState) {
                         )
                     }
                     if (state.backupProfile?.enabled == true) {
-                        Row(
-                            Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            BackupProfile.intervals.forEach { minutes ->
-                                SelectChip(
-                                    text = BackupProfile.label(minutes),
-                                    selected = state.backupProfile?.intervalMinutes == minutes,
-                                    onClick = { state.setBackupInterval(minutes) },
-                                )
-                            }
-                        }
+                        Text(
+                            "Syncs automatically every 10 seconds. Devices on the same " +
+                                "network sync directly; others sync through Dropbox.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkSoft,
+                        )
                     }
                 }
                 if (state.dropboxStatus.isNotBlank()) {

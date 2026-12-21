@@ -646,6 +646,43 @@ class DropboxClient:
             out.append((name, r.content.decode("utf-8")))
         return out
 
+    def poll_events(self, cursor):
+        """Incremental folder listing: one API call per poll once a cursor
+        exists, and only changed entries are returned."""
+        if cursor is None:
+            result = self._rpc("files/list_folder", {"path": "", "recursive": False})
+        else:
+            result = self._rpc("files/list_folder/continue", {"cursor": cursor})
+        entries = []
+        while True:
+            for item in result.get("entries") or []:
+                tag = item.get(".tag")
+                if tag == "file":
+                    entries.append({
+                        "name": item.get("name") or "",
+                        "rev": item.get("rev") or item.get("content_hash") or "",
+                        "deleted": False,
+                    })
+                elif tag == "deleted":
+                    entries.append({
+                        "name": item.get("name") or "",
+                        "rev": "",
+                        "deleted": True,
+                    })
+            cursor = result.get("cursor")
+            if not result.get("has_more"):
+                break
+            result = self._rpc("files/list_folder/continue", {"cursor": cursor})
+        return entries, cursor
+
+    def download(self, name: str) -> str:
+        r = self._content("files/download", {"path": self._path(name)})
+        if r.status_code == 409:
+            return ""
+        if r.status_code >= 400:
+            raise BackupError(f"Dropbox error {r.status_code}: {r.text[:200]}")
+        return r.content.decode("utf-8")
+
 
 class FolderProvider:
     """Back up into any ordinary folder the user picks.
@@ -743,6 +780,32 @@ class FolderProvider:
             raise BackupError(f"could not read the backup folder: {e}") from e
         return out
 
+    def poll_events(self, cursor):
+        seen = dict(cursor or {})
+        entries = []
+        if not self.folder or not self.folder.is_dir():
+            return entries, seen
+        try:
+            for path in self.folder.glob("sec-*.json"):
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                rev = f"{st.st_mtime_ns}:{st.st_size}"
+                if seen.get(path.name) != rev:
+                    seen[path.name] = rev
+                    entries.append({"name": path.name, "rev": rev, "deleted": False})
+            for name in list(seen):
+                if not (self.folder / name).exists():
+                    seen.pop(name, None)
+                    entries.append({"name": name, "rev": "", "deleted": True})
+        except Exception as e:
+            raise BackupError(f"could not read the backup folder: {e}") from e
+        return entries, seen
+
+    def download(self, name: str) -> str:
+        return self.download_named(name)
+
 
 # ----------------------------------------------------------------------
 # Manager: timers + Qt signals + thread offloading
@@ -789,6 +852,11 @@ class BackupManager(QObject):
         self._last_error: str | None = None
         self._unreadable_history: set[str] = set()
         self._sync_request_task: asyncio.Task | None = None
+        self.lan = None
+        self._cursor = None
+        self._seen_revs: dict[str, str] = {}
+        self._own_history_hash: str | None = None
+        self._account_hash: str | None = None
 
     # ---------- profiles ----------
 
@@ -985,8 +1053,8 @@ class BackupManager(QObject):
         self.store.append(peer, text, mine)
         self.request_sync()
 
-    def request_sync(self, delay: float = 2.5) -> None:
-        """Coalesce message-driven sync requests into one Dropbox round."""
+    def request_sync(self, delay: float = 1.5) -> None:
+        """Coalesce message-driven sync requests into one round (LAN first)."""
         if not self.linked or not self.config.enabled or not self.store.enabled:
             return
         if self._sync_request_task is not None and not self._sync_request_task.done():
@@ -1002,11 +1070,14 @@ class BackupManager(QObject):
 
     # ---------- timer ----------
 
+    SYNC_INTERVAL_MS = 10_000
+
     def _restart_timer(self) -> None:
         self._timer.stop()
         if not (self.config.enabled and self.linked):
             return
-        self._timer.start(int(_clamp_interval(self.config.interval_minutes)) * 60_000)
+        # Fixed 10 second sync; not user configurable.
+        self._timer.start(self.SYNC_INTERVAL_MS)
 
     def _on_timer(self):
         asyncio.ensure_future(self.sync_and_backup())
@@ -1029,9 +1100,13 @@ class BackupManager(QObject):
             self.config.enabled = True
             self.config.first_run_done = True
             self.save_config()
+            self._cursor = None
+            self._seen_revs.clear()
+            self._own_history_hash = None
+            self._account_hash = None
             self._restart_timer()
             if self.store.enabled:
-                self.request_sync(delay=1.5)
+                self.request_sync(delay=0.8)
             if self.provider == "folder":
                 self.status_changed.emit(f"Backing up to {self.client.email}")
             else:
@@ -1060,6 +1135,10 @@ class BackupManager(QObject):
             self.client = self._build_client()
         self.config.enabled = False
         self.config.google_email = ""
+        self._cursor = None
+        self._seen_revs.clear()
+        self._own_history_hash = None
+        self._account_hash = None
         self.save_config()
         self.status_changed.emit(f"{where.capitalize()} disconnected")
 
@@ -1115,9 +1194,21 @@ class BackupManager(QObject):
             print(f"[backup] could not delete cloud backups: {e}")
             return 0
 
+    async def _upload_history_if_changed(self, own: str) -> bool:
+        blob = self.store.export_envelope()
+        if not blob:
+            return False
+        digest = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+        if digest == self._own_history_hash:
+            return False
+        await asyncio.to_thread(self.client.upload, own, blob)
+        self._own_history_hash = digest
+        return True
+
     async def sync_history(self) -> int:
-        """Pull the other devices' history from Dropbox, merge, then publish
-        the union. Messages never touch the relay."""
+        """Only download other devices' changed history files (Dropbox cursor,
+        no re-downloads), merge them, and upload our own file only when it
+        changed."""
         if self._busy or not self.linked or not self.store.enabled:
             return 0
         device = _safe(str(self.device_id or "pc"))[:8]
@@ -1126,9 +1217,23 @@ class BackupManager(QObject):
         self._busy = True
         added = 0
         try:
-            files = await asyncio.to_thread(self.client.download_all, prefix)
-            for name, blob in files:
-                if name == own:
+            entries, cursor = await asyncio.to_thread(
+                self.client.poll_events, self._cursor
+            )
+            self._cursor = cursor
+            for entry in entries:
+                name = entry.get("name") or ""
+                if not name.startswith(prefix) or name == own:
+                    continue
+                if entry.get("deleted"):
+                    self._seen_revs.pop(name, None)
+                    continue
+                rev = entry.get("rev") or ""
+                if self._seen_revs.get(name) == rev:
+                    continue
+                blob = await asyncio.to_thread(self.client.download, name)
+                self._seen_revs[name] = rev
+                if not blob:
                     continue
                 digest = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
                 if digest in self._unreadable_history:
@@ -1140,9 +1245,7 @@ class BackupManager(QObject):
                     added += merged
             if added:
                 self.history_imported.emit(added)
-            blob = self.store.export_envelope()
-            if blob:
-                await asyncio.to_thread(self.client.upload, own, blob)
+            await self._upload_history_if_changed(own)
             self.config.last_backup_ts = time.time()
             self.save_config()
             if added:
@@ -1156,9 +1259,20 @@ class BackupManager(QObject):
         return added
 
     async def sync_and_backup(self, manual: bool = False) -> None:
-        """One full two-way cycle: merge other devices' histories from
-        Dropbox, publish ours, then upload the encrypted account bundle."""
-        if self._busy or not self.linked or not self.store.enabled:
+        """One full two-way cycle: first try the encrypted LAN fast path,
+        then poll Dropbox for changed history and upload whatever changed."""
+        if not self.linked or not self.config.enabled or not self.store.enabled:
+            return
+        if self.lan is not None:
+            try:
+                lan_added = await self.lan.sync_now()
+                if lan_added > 0:
+                    self.status_changed.emit(
+                        f"Synced {lan_added} message{'s' if lan_added != 1 else ''} over local network"
+                    )
+            except Exception as e:
+                print(f"[backup] lan sync failed: {e}")
+        if self._busy:
             return
         await self.sync_history()
         await self.backup_now(manual=manual)
@@ -1171,11 +1285,15 @@ class BackupManager(QObject):
             if manual:
                 self.status_changed.emit("Sign in with your passphrase to back up")
             return
-
+        digest = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+        changed = digest != self._account_hash
         self._busy = True
-        self.status_changed.emit(f"Backing up to {self.where}...")
+        if changed:
+            self.status_changed.emit(f"Backing up to {self.where}...")
         try:
-            await asyncio.to_thread(self.client.upload, f"{self._base}.json", blob)
+            if changed:
+                await asyncio.to_thread(self.client.upload, f"{self._base}.json", blob)
+                self._account_hash = digest
             self.config.last_backup_ts = time.time()
             self.save_config()
             self.status_changed.emit(
@@ -1238,16 +1356,26 @@ class BackupManager(QObject):
     # ---------- lifecycle ----------
 
     async def startup(self) -> None:
-        """Called once the window exists: restore the backup timer and do a
-        two-way sync shortly after login/start."""
+        """Called once the window exists: start the LAN listener, restore the
+        fixed 10 s timer and do a two-way sync shortly after login/start."""
+        if self.lan is not None:
+            try:
+                await self.lan.start()
+            except Exception as e:
+                print(f"[backup] lan sync unavailable: {e}")
         if self.linked and self.config.enabled:
             self._restart_timer()
-            self.request_sync(delay=2.5)
+            self.request_sync(delay=1.2)
 
     def shutdown(self) -> None:
         self._timer.stop()
         if self._sync_request_task is not None and not self._sync_request_task.done():
             self._sync_request_task.cancel()
+        if self.lan is not None:
+            try:
+                self.lan.stop()
+            except Exception:
+                pass
 
 
 # ----------------------------------------------------------------------

@@ -35,10 +35,14 @@ MAX_AVATAR_BYTES = 1024 * 1024  # 1 MiB encrypted blob
 # Version gate. Clients put this in hello and register; older builds do not
 # send it and are turned away instead of half-working without the current
 # key and recovery flow.
-CLIENT_PROTO = 2
+CLIENT_PROTO = 3
 UPDATE_REQUIRED = (
     "This version of SEC is out of date. Download the latest version "
     "from https://flashchat.store"
+)
+NOT_FRIENDS_MESSAGE = (
+    "Oh! Looks Like This User Hasnt Accepted Your Friend Request! "
+    "Wait Until The Persons Profile Isnt Grayed Out"
 )
 
 
@@ -137,14 +141,17 @@ def _prune_old_pictures(user_id: str, keep: int = 3):
             pass
 
 
-async def _notify_avatar_changed(user_id: str, version: int):
-    """Tell the user's contacts to refetch. They still need the key, which
-    only travels inside their encrypted chat channel."""
+async def _notify_avatar_changed(user_id: str, version: int, exclude=None):
+    """Tell accepted friends AND the account's other devices to refetch the
+    picture if their cached version is older."""
     payload = json.dumps({
         "type": "avatar_changed", "user_id": user_id, "version": version,
     })
-    for watcher_id in models.get_watchers(user_id):
+    targets = set(models.get_watchers(user_id)) | {user_id}
+    for watcher_id in targets:
         for peer_ws in list(CONNECTED.get(watcher_id, ())):
+            if peer_ws is exclude:
+                continue
             try:
                 await peer_ws.send(payload)
             except Exception:
@@ -406,6 +413,12 @@ async def handler(ws):
                         # Blocked: the relay silently drops it. The sender gets
                         # no hint, and nothing is ever queued for the blocker.
                         continue
+                    if not models.are_friends(envelope["sender_id"], recipient):
+                        await ws.send(json.dumps({
+                            "type": "error", "reason": "not_friends",
+                            "message": NOT_FRIENDS_MESSAGE,
+                        }))
+                        continue
                     models.enqueue_message(envelope)
                     for peer_ws in CONNECTED.get(recipient, ()):
                         await peer_ws.send(json.dumps({
@@ -434,7 +447,14 @@ async def handler(ws):
 
             if msg_type in ("rtc_offer", "rtc_answer", "rtc_ice_candidate", "rtc_end"):
                 target = msg["to_user"]
-                for peer_ws in CONNECTED.get(target, ()):
+                if not models.are_friends(user_id, target):
+                    if msg_type == "rtc_offer":
+                        await ws.send(json.dumps({
+                            "type": "error", "reason": "not_friends",
+                            "message": NOT_FRIENDS_MESSAGE,
+                        }))
+                    continue
+                for peer_ws in list(CONNECTED.get(target, ())):
                     await peer_ws.send(raw)
                 continue
 
@@ -448,27 +468,90 @@ async def handler(ws):
                 continue
 
             if msg_type == "add_contact":
-                target_id = msg["contact_id"]
+                # Sends a friend request; messaging/calling only unlocks once
+                # the other person accepts.
+                target_id = msg.get("contact_id") or msg.get("user_id")
+                if not target_id or target_id == user_id:
+                    continue
                 if models.is_blocked_either(user_id, target_id):
                     await ws.send(json.dumps({"type": "error", "reason": "cannot_add"}))
                     continue
                 if models.get_profile(target_id) is None:
                     await ws.send(json.dumps({"type": "error", "reason": "no_such_user"}))
                     continue
-                models.add_contact(user_id, target_id)
-                profile = models.get_profile(target_id)
-                status = effective_status(target_id)
-                await ws.send(json.dumps({
-                    "type": "contact_added", "contact": profile,
-                    "online": status != "offline", "status": status,
-                }))
+                outcome = models.send_friend_request(user_id, target_id)
+                if outcome == "pending":
+                    await ws.send(json.dumps({
+                        "type": "friend_request_sent", "to_user": target_id,
+                    }))
+                    for peer_ws in list(CONNECTED.get(target_id, ())):
+                        try:
+                            await peer_ws.send(json.dumps({
+                                "type": "friend_request", "from_user": user_id,
+                            }))
+                        except Exception:
+                            pass
+                elif outcome == "accepted":
+                    await ws.send(json.dumps({
+                        "type": "friend_request_accepted", "user_id": target_id,
+                    }))
+                    for peer_ws in list(CONNECTED.get(target_id, ())):
+                        try:
+                            await peer_ws.send(json.dumps({
+                                "type": "friend_request_accepted", "user_id": user_id,
+                            }))
+                        except Exception:
+                            pass
+                elif outcome == "friends":
+                    await ws.send(json.dumps({
+                        "type": "friend_request_result", "to_user": target_id,
+                        "status": "friends",
+                    }))
+                continue
+
+            if msg_type == "accept_friend_request":
+                requester = msg.get("user_id") or msg.get("from_user")
+                if requester and models.accept_friend_request(user_id, requester):
+                    await ws.send(json.dumps({
+                        "type": "friend_request_accepted", "user_id": requester,
+                    }))
+                    for peer_ws in list(CONNECTED.get(requester, ())):
+                        try:
+                            await peer_ws.send(json.dumps({
+                                "type": "friend_request_accepted", "user_id": user_id,
+                            }))
+                        except Exception:
+                            pass
+                continue
+
+            if msg_type == "decline_friend_request":
+                requester = msg.get("user_id") or msg.get("from_user")
+                if requester and models.decline_friend_request(user_id, requester):
+                    await ws.send(json.dumps({
+                        "type": "friend_request_declined", "user_id": requester,
+                    }))
+                    for peer_ws in list(CONNECTED.get(requester, ())):
+                        try:
+                            await peer_ws.send(json.dumps({
+                                "type": "friend_request_declined", "user_id": user_id,
+                            }))
+                        except Exception:
+                            pass
                 continue
 
             if msg_type == "remove_contact":
-                models.remove_contact(user_id, msg["contact_id"])
+                target = msg["contact_id"]
+                models.remove_contact(user_id, target)
                 await ws.send(json.dumps({
-                    "type": "contact_removed", "contact_id": msg["contact_id"],
+                    "type": "contact_removed", "contact_id": target,
                 }))
+                for peer_ws in list(CONNECTED.get(target, ())):
+                    try:
+                        await peer_ws.send(json.dumps({
+                            "type": "contact_removed", "contact_id": user_id,
+                        }))
+                    except Exception:
+                        pass
                 continue
 
             if msg_type == "block_user":
@@ -507,14 +590,34 @@ async def handler(ws):
                     status = effective_status(c["id"])
                     c["status"] = status
                     c["online"] = status != "offline"
-                await ws.send(json.dumps({"type": "contacts_list", "contacts": contacts}))
+                    c["bio"] = ""
+                reqs = models.list_friend_requests(user_id)
+                me = models.get_profile(user_id) or {}
+                await ws.send(json.dumps({
+                    "type": "contacts_list",
+                    "contacts": contacts,
+                    "incoming_requests": reqs["incoming"],
+                    "outgoing_requests": reqs["outgoing"],
+                    "me": {
+                        "id": user_id,
+                        "avatar_id": me.get("avatar_id") or "default",
+                        "avatar_version": int(me.get("avatar_version") or 0),
+                    },
+                }))
                 continue
 
             if msg_type == "update_profile":
                 models.update_profile(
-                    user_id, bio=msg.get("bio"), avatar_id=msg.get("avatar_id"),
+                    user_id, bio=None, avatar_id=msg.get("avatar_id"),
                 )
                 await ws.send(json.dumps({"type": "profile_updated"}))
+                for peer_ws in list(CONNECTED.get(user_id, ())):
+                    if peer_ws is ws:
+                        continue
+                    try:
+                        await peer_ws.send(json.dumps({"type": "profile_refresh"}))
+                    except Exception:
+                        pass
                 continue
 
             if msg_type == "upload_avatar":
@@ -537,12 +640,18 @@ async def handler(ws):
                 path.write_bytes(blob)
                 _prune_old_pictures(user_id)
                 await ws.send(json.dumps({"type": "avatar_uploaded", "version": version}))
-                await _notify_avatar_changed(user_id, version)
+                await _notify_avatar_changed(user_id, version, exclude=ws)
                 log.info("avatar v%s uploaded for %s (%s bytes)", version, user_id, len(blob))
                 continue
 
             if msg_type == "fetch_avatar":
                 target = msg["user_id"]
+                if target != user_id and not models.are_friends(user_id, target):
+                    await ws.send(json.dumps({
+                        "type": "avatar_blob", "user_id": target,
+                        "version": 0, "blob": None, "denied": True,
+                    }))
+                    continue
                 version = models.get_avatar_version(target)
                 path = _avatar_path(target, version)
                 blob_b64 = None
@@ -567,7 +676,7 @@ async def handler(ws):
                     except Exception:
                         pass
                 await ws.send(json.dumps({"type": "avatar_uploaded", "version": 0}))
-                await _notify_avatar_changed(user_id, 0)
+                await _notify_avatar_changed(user_id, 0, exclude=ws)
                 continue
 
             if msg_type == "create_group":

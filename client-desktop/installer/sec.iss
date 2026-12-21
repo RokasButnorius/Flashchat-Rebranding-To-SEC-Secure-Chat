@@ -2,7 +2,7 @@
 ; Per-user install, no administrator rights required.
 
 #define AppName "SEC Secure Chat"
-#define AppVersion "MUO26 V1.1"
+#define AppVersion "MUO26 V1.1.1"
 #define AppPublisher "Rokas Butnorius"
 #define AppExe "Sec.exe"
 
@@ -16,7 +16,7 @@ DefaultGroupName=SEC
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=output
-OutputBaseFilename=SECSetup-1.1
+OutputBaseFilename=SECSetup-1.1.1
 SetupIconFile=..\logo.ico
 UninstallDisplayIcon={app}\{#AppExe}
 Compression=lzma2/ultra64

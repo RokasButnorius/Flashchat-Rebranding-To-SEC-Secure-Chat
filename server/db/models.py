@@ -36,6 +36,16 @@ def init_db():
         conn.commit()
     except Exception:
         pass
+    # Friendships are mutual now: older one-way contact rows become friends
+    # on both sides so existing chats keep working.
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO contacts (owner_id, contact_id, added_at) "
+            "SELECT contact_id, owner_id, added_at FROM contacts"
+        )
+        conn.commit()
+    except Exception:
+        pass
     conn.close()
 
 
@@ -122,9 +132,8 @@ def get_or_create_user(user_id: str, is_anonymous: bool = False) -> dict:
 
 
 def update_profile(user_id: str, bio: Optional[str] = None, avatar_id: Optional[str] = None):
+    """Bio is retired for now; only the avatar id is stored."""
     with get_conn() as conn:
-        if bio is not None:
-            conn.execute("UPDATE users SET bio = ? WHERE id = ?", (bio, user_id))
         if avatar_id is not None:
             conn.execute("UPDATE users SET avatar_id = ? WHERE id = ?", (avatar_id, user_id))
 
@@ -185,13 +194,25 @@ def touch_last_seen(user_id: str):
 
 
 def search_users(query: str, exclude_user_id: str, limit: int = 20) -> list[dict]:
+    """Search only returns a public card for accepted friends; everyone else
+    is just a username plus their relation to the searcher."""
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, bio, avatar_id, avatar_version, is_anonymous FROM users "
             "WHERE id LIKE ? AND id != ? AND is_anonymous = 0 LIMIT ?",
             (f"%{query}%", exclude_user_id, limit),
         ).fetchall()
-        return [dict(r) for r in rows]
+    out = []
+    for row in rows:
+        item = dict(row)
+        relation = friendship_status(exclude_user_id, item["id"])
+        item["relation"] = relation
+        item["bio"] = ""
+        if relation != "friends":
+            item["avatar_id"] = "default"
+            item["avatar_version"] = 0
+        out.append(item)
+    return out
 
 
 def add_contact(owner_id: str, contact_id: str):
@@ -205,9 +226,130 @@ def add_contact(owner_id: str, contact_id: str):
 def remove_contact(owner_id: str, contact_id: str):
     with get_conn() as conn:
         conn.execute(
-            "DELETE FROM contacts WHERE owner_id = ? AND contact_id = ?",
-            (owner_id, contact_id),
+            "DELETE FROM contacts WHERE (owner_id = ? AND contact_id = ?) "
+            "OR (owner_id = ? AND contact_id = ?)",
+            (owner_id, contact_id, contact_id, owner_id),
         )
+        conn.execute(
+            "DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) "
+            "OR (from_id = ? AND to_id = ?)",
+            (owner_id, contact_id, contact_id, owner_id),
+        )
+
+
+def are_friends(a: str, b: str) -> bool:
+    if not a or not b or a == b:
+        return False
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM contacts WHERE owner_id = ? AND contact_id = ?",
+            (a, b),
+        ).fetchone()
+        return row is not None
+
+
+def friendship_status(a: str, b: str) -> str:
+    if a == b:
+        return "self"
+    if are_friends(a, b):
+        return "friends"
+    with get_conn() as conn:
+        if conn.execute(
+            "SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?", (a, b)
+        ).fetchone():
+            return "outgoing"
+        if conn.execute(
+            "SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?", (b, a)
+        ).fetchone():
+            return "incoming"
+    return "none"
+
+
+def send_friend_request(from_id: str, to_id: str) -> str:
+    """Returns 'self', 'friends', 'accepted' (they had requested us) or
+    'pending' (new pending request stored)."""
+    if from_id == to_id:
+        return "self"
+    with get_conn() as conn:
+        if conn.execute(
+            "SELECT 1 FROM contacts WHERE owner_id = ? AND contact_id = ?", (from_id, to_id)
+        ).fetchone():
+            return "friends"
+        reverse = conn.execute(
+            "SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?", (to_id, from_id)
+        ).fetchone()
+        if reverse is not None:
+            now = time.time()
+            conn.execute(
+                "INSERT OR IGNORE INTO contacts (owner_id, contact_id, added_at) VALUES (?, ?, ?)",
+                (from_id, to_id, now),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO contacts (owner_id, contact_id, added_at) VALUES (?, ?, ?)",
+                (to_id, from_id, now),
+            )
+            conn.execute(
+                "DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) "
+                "OR (from_id = ? AND to_id = ?)",
+                (from_id, to_id, to_id, from_id),
+            )
+            return "accepted"
+        conn.execute(
+            "INSERT OR IGNORE INTO friend_requests (from_id, to_id, created_at) VALUES (?, ?, ?)",
+            (from_id, to_id, time.time()),
+        )
+        return "pending"
+
+
+def accept_friend_request(user_id: str, requester_id: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?",
+            (requester_id, user_id),
+        ).fetchone()
+        if row is None:
+            return False
+        now = time.time()
+        conn.execute(
+            "INSERT OR IGNORE INTO contacts (owner_id, contact_id, added_at) VALUES (?, ?, ?)",
+            (user_id, requester_id, now),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO contacts (owner_id, contact_id, added_at) VALUES (?, ?, ?)",
+            (requester_id, user_id, now),
+        )
+        conn.execute(
+            "DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) "
+            "OR (from_id = ? AND to_id = ?)",
+            (requester_id, user_id, user_id, requester_id),
+        )
+        return True
+
+
+def decline_friend_request(user_id: str, requester_id: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?",
+            (requester_id, user_id),
+        )
+        return cur.rowcount > 0
+
+
+def list_friend_requests(user_id: str) -> dict:
+    with get_conn() as conn:
+        incoming = [
+            r["from_id"] for r in conn.execute(
+                "SELECT from_id FROM friend_requests WHERE to_id = ? ORDER BY created_at",
+                (user_id,),
+            ).fetchall()
+        ]
+        outgoing = [
+            r["to_id"] for r in conn.execute(
+                "SELECT to_id FROM friend_requests WHERE from_id = ? ORDER BY created_at",
+                (user_id,),
+            ).fetchall()
+        ]
+    return {"incoming": incoming, "outgoing": outgoing}
 
 
 def list_contacts(owner_id: str) -> list[dict]:

@@ -35,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.sec.data.AppState
 import com.example.sec.data.Message
+import com.example.sec.data.NOT_FRIEND_MSG
 import com.example.sec.ui.components.Avatar
 import com.example.sec.ui.components.Glyph
 import com.example.sec.ui.components.GradientButton
@@ -144,23 +146,31 @@ fun ChatScreen(state: AppState) {
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CallChip("Call") {
-                    val intent = android.content.Intent(context, com.example.sec.calls.CallActivity::class.java)
-                        .putExtra(com.example.sec.calls.CallActivity.EXTRA_PEER, peer)
-                        .putExtra(
-                            com.example.sec.calls.CallActivity.EXTRA_DIRECTION,
-                            com.example.sec.calls.CallActivity.DIRECTION_OUTGOING,
-                        )
-                    context.startActivity(intent)
+                    if (!state.isFriend(peer)) {
+                        state.notify(NOT_FRIEND_MSG)
+                    } else {
+                        val intent = android.content.Intent(context, com.example.sec.calls.CallActivity::class.java)
+                            .putExtra(com.example.sec.calls.CallActivity.EXTRA_PEER, peer)
+                            .putExtra(
+                                com.example.sec.calls.CallActivity.EXTRA_DIRECTION,
+                                com.example.sec.calls.CallActivity.DIRECTION_OUTGOING,
+                            )
+                        context.startActivity(intent)
+                    }
                 }
                 CallChip("Video") {
-                    val intent = android.content.Intent(context, com.example.sec.calls.CallActivity::class.java)
-                        .putExtra(com.example.sec.calls.CallActivity.EXTRA_PEER, peer)
-                        .putExtra(
-                            com.example.sec.calls.CallActivity.EXTRA_DIRECTION,
-                            com.example.sec.calls.CallActivity.DIRECTION_OUTGOING,
-                        )
-                        .putExtra(com.example.sec.calls.CallActivity.EXTRA_VIDEO, true)
-                    context.startActivity(intent)
+                    if (!state.isFriend(peer)) {
+                        state.notify(NOT_FRIEND_MSG)
+                    } else {
+                        val intent = android.content.Intent(context, com.example.sec.calls.CallActivity::class.java)
+                            .putExtra(com.example.sec.calls.CallActivity.EXTRA_PEER, peer)
+                            .putExtra(
+                                com.example.sec.calls.CallActivity.EXTRA_DIRECTION,
+                                com.example.sec.calls.CallActivity.DIRECTION_OUTGOING,
+                            )
+                            .putExtra(com.example.sec.calls.CallActivity.EXTRA_VIDEO, true)
+                        context.startActivity(intent)
+                    }
                 }
             }
             }
@@ -262,43 +272,44 @@ private fun CallChip(text: String, onClick: () -> Unit) {
 @Composable
 private fun PeerProfileDialog(state: AppState, peer: String, onClose: () -> Unit) {
     val contact = state.contacts[peer]
+    val friend = state.isFriend(peer)
+    val incoming = state.incomingRequests.contains(peer)
+    val outgoing = state.outgoingRequests.contains(peer)
     Dialog(onDismissRequest = onClose) {
         NeoCard(shadow = 4.dp, contentPadding = PaddingValues(20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Avatar(
                     name = peer,
-                    avatarId = contact?.avatarId ?: "default",
+                    avatarId = if (friend) (contact?.avatarId ?: "default") else "default",
                     size = 64.dp,
-                    imagePath = state.avatarPaths[peer],
+                    modifier = Modifier.alpha(if (friend) 1f else 0.35f),
+                    imagePath = if (friend) state.avatarPaths[peer] else null,
                 )
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         peer,
                         style = MaterialTheme.typography.titleLarge,
-                        color = Ink,
+                        color = if (friend) Ink else InkDim,
                         maxLines = 1,
                     )
                     Text(
-                        if (contact?.online == true) "online" else "offline",
+                        when {
+                            !friend && outgoing -> "Friend request sent"
+                            !friend && incoming -> "Wants to be friends"
+                            !friend -> "Not friends yet"
+                            contact?.online == true -> "online"
+                            else -> "offline"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (contact?.online == true) GreenDeep else InkDim,
+                        color = if (friend && contact?.online == true) GreenDeep else InkDim,
                     )
                 }
             }
 
-            if (!contact?.bio.isNullOrBlank()) {
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    contact?.bio.orEmpty(),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = InkSoft,
-                )
-            }
-
             Spacer(Modifier.height(18.dp))
 
-            if (state.isFriend(peer)) {
+            if (friend) {
                 Box(
                     Modifier
                         .fillMaxWidth()
@@ -318,6 +329,38 @@ private fun PeerProfileDialog(state: AppState, peer: String, onClose: () -> Unit
                         color = Danger,
                     )
                 }
+            } else if (incoming) {
+                GradientButton(
+                    text = "Accept friend request",
+                    onClick = {
+                        state.acceptFriendRequest(peer)
+                        onClose()
+                    },
+                    height = 48.dp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Decline request",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Danger,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            state.declineFriendRequest(peer)
+                            onClose()
+                        }
+                        .padding(vertical = 8.dp),
+                )
+            } else if (outgoing) {
+                Text(
+                    "Oh! Looks Like This User Hasnt Accepted Your Friend Request! Wait Until The Persons Profile Isnt Grayed Out",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkSoft,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                )
             } else {
                 GradientButton(
                     text = "Add friend",
