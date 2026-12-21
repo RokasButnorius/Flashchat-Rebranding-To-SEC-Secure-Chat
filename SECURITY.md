@@ -14,7 +14,7 @@ fix them before details are public.
 
 Useful details to include:
 
-- affected version (`MUO26 V1.1` or newer) and platform (Windows / Android)
+- affected version (`MUO26 V1.1.1` or newer) and platform (Windows / Android)
 - steps to reproduce and what you expected to happen
 - any proof-of-concept or logs (never include your own password, recovery
   key or private keys - nobody from SEC will ask for them)
@@ -27,6 +27,16 @@ publishing details.
 Security audit reports and third-party scans for current and past releases:
 
 **https://flashchat.store/security/**
+
+For MUO26 V1.1.1 (21 December 2026):
+
+- self-conducted static audit report (PDF, Android APK + Windows desktop),
+  including review of the encrypted LAN sync, friend-request enforcement and
+  profile/avatar privacy code
+- Bandit 0 high / 0 medium / 91 low across 9,640 lines of first-party Python;
+  pip-audit 0 known vulnerabilities across 34 packages
+- VirusTotal - 0/67 detections on `SEC-MUO26-V1.1.1.apk`, 0/66 on
+  `SECSetup-1.1.1.exe` (21 December 2026)
 
 For MUO26 V1.1 (20 December 2026):
 
